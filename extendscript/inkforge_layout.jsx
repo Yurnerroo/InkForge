@@ -6,13 +6,15 @@
  * InDesign (tests/extendscript/). Реалізовано:
  *
  *   1. Preflight шрифтів (checkFonts).
- *   2. Змінні колонтитула: дата випуску, номер (setRunningHeaderVariables).
+ *   2. Номер, наскрізний номер і дата в рядку випуску (updateIssueLines).
  *   3. Групування фреймів сторінки навколо заголовків (findArticleClusters).
  *      Стаття може лежати цілою в одному фреймі або бути розділена на фрейм
  *      заголовка і фрейм(и) ліда/тіла -- підтримуються обидва варіанти.
  *   4. Вставка статті повністю (insertParts): старе форматування скидається,
  *      кожна частина отримує оформлення такої самої частини шаблону.
- *   5. Заміна фото; якщо фото не надали -- попередження.
+ *   5. Заміна фото без спотворення. Старе фото без заміни прибирається; якщо
+ *      текст не поміщається -- фото зменшуються, потім прибираються
+ *      (makeRoomWithPhotos).
  *   6. Підтискання Horizontal Scale тексту (не заголовка) до 97%
  *      (fitFrameText).
  *   7. Чергування шрифту заголовка, де правило підтверджено
@@ -27,7 +29,8 @@
  * сторінка лишається без жодних змін.
  *
  * ЩЕ НЕ РЕАЛІЗОВАНО (навмисно, не забуто):
- *   - Tracking і зменшення/прибирання фото, коли тексту забагато.
+ *   - Tracking: верстальниця ним текст не стискає (MIF 7-10).
+ *   - Збільшення фото, коли тексту замало.
  *   - Виділення слів усередині абзацу (напр. рожеві дати в прогнозі
  *     магнітних бур): абзац отримує одне оформлення.
  *
@@ -140,8 +143,9 @@ function checkFonts(plan) {
 function promptForIssueMeta() {
     var issueDate = scriptArg("issueDate");
     var issueNumber = scriptArg("issueNumber");
+    var totalNumber = scriptArg("totalNumber");
     if (issueDate && issueNumber) {
-        return { issueDate: issueDate, issueNumber: issueNumber };
+        return { issueDate: issueDate, issueNumber: issueNumber, totalNumber: totalNumber };
     }
 
     var dialog = new Window("dialog", "InkForge — дані випуску");
@@ -157,33 +161,153 @@ function promptForIssueMeta() {
     if (dialog.show() !== 1) {
         throw new Error("Скасовано користувачем.");
     }
-    return { issueDate: dateField.text, issueNumber: numberField.text };
+    return { issueDate: dateField.text, issueNumber: numberField.text, totalNumber: totalNumber };
+}
+
+var MONTH_NAMES = [
+    "січень", "лютий", "березень", "квітень", "травень", "червень",
+    "липень", "серпень", "вересень", "жовтень", "листопад", "грудень"
+];
+var MAX_ISSUE_LINE_LENGTH = 120;
+
+/**
+ * Розбирає дату випуску: "2026-10-01" (лаунчер) або "01.10.2026" (діалог).
+ */
+function parseIssueDate(text) {
+    var iso = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*$/.exec(String(text || ""));
+    var local = /^\s*(\d{1,2})\.(\d{1,2})\.(\d{4})\s*$/.exec(String(text || ""));
+    if (!iso && !local) {
+        return null;
+    }
+    var date = iso
+        ? { year: iso[1], month: Number(iso[2]), day: Number(iso[3]) }
+        : { year: local[3], month: Number(local[2]), day: Number(local[1]) };
+    return date.month >= 1 && date.month <= 12 && date.day >= 1 && date.day <= 31 ? date : null;
 }
 
 /**
- * Проставляє текстові змінні колонтитула. Очікує, що вони вже визначені в
- * документі-основі (створюються один раз вручну: Type > Text Variables).
+ * Знаходить у рядку номер, наскрізний номер і дату. Підходять усі три газети:
+ * "№ 9 (124) / вересень / 2026 / Ціна...", "№ 9, вересень 2026 р.",
+ * "№ 9 (918) від 26.02.2026 р.". Повертає null, якщо це не рядок випуску.
  */
-function setRunningHeaderVariables(doc, issueDate, issueNumber) {
-    var pairs = { InkForge_IssueDate: issueDate, InkForge_IssueNumber: issueNumber };
-    for (var name in pairs) {
-        if (!pairs.hasOwnProperty(name)) {
+function parseIssueLine(text) {
+    if (text.length > MAX_ISSUE_LINE_LENGTH) {
+        return null;
+    }
+    function part(match, value) {
+        return { start: match.index + match[0].indexOf(value), value: value };
+    }
+    var number = /^\s*№\s*(\d+)/.exec(text);
+    if (!number) {
+        return null;
+    }
+    var found = { number: part(number, number[1]), total: null, date: null, month: null, year: null };
+    var total = /\(\s*(\d+)\s*\)/.exec(text);
+    if (total) {
+        found.total = part(total, total[1]);
+    }
+    var date = /\d{1,2}\.\d{1,2}\.\d{4}/.exec(text);
+    if (date) {
+        found.date = part(date, date[0]);
+        return found;
+    }
+    for (var i = 0; i < MONTH_NAMES.length; i++) {
+        var at = text.toLowerCase().indexOf(MONTH_NAMES[i]);
+        if (at >= 0) {
+            found.month = { start: at, value: text.substr(at, MONTH_NAMES[i].length) };
+        }
+    }
+    var year = /20\d\d/.exec(text);
+    if (!found.month || !year) {
+        return null;
+    }
+    found.year = part(year, year[0]);
+    return found;
+}
+
+/**
+ * Замінює шматок тексту, зберігаючи його оформлення.
+ */
+function replaceInStory(story, piece, text) {
+    if (piece.value === text) {
+        return;
+    }
+    for (var i = piece.start + piece.value.length - 1; i > piece.start; i--) {
+        story.characters.item(i).remove();
+    }
+    story.characters.item(piece.start).contents = text;
+}
+
+/**
+ * Наскрізний номер: заданий у лаунчері або порахований від минулого випуску.
+ */
+function nextTotal(line, meta) {
+    if (/^\s*\d+\s*$/.test(meta.totalNumber || "")) {
+        return String(Number(meta.totalNumber));
+    }
+    var before = Number(line.number.value);
+    var now = Number(meta.issueNumber);
+    // Менший номер -- почався новий рік: рахуємо, що шаблон був останнім у
+    // попередньому. Про це окремо попереджаємо.
+    return String(Number(line.total.value) + (now >= before ? now - before : now));
+}
+
+/**
+ * Оновлює номер, наскрізний номер і дату в кожному рядку випуску ("Ти і Я"
+ * має його на кожній сторінці).
+ */
+function updateIssueLines(doc, meta) {
+    var date = parseIssueDate(meta.issueDate);
+    var hasNumber = /^\s*\d+\s*$/.test(meta.issueNumber || "");
+    if (!date) {
+        ATTENTION.push("шапка: дату випуску не задано або не розпізнано -- лишилась стара.");
+    }
+    if (!hasNumber) {
+        ATTENTION.push("шапка: номер випуску не задано -- лишився старий.");
+    }
+    if (!date && !hasNumber) {
+        return;
+    }
+
+    var stories = doc.stories.everyItem().getElements();
+    var updated = 0;
+    var example = "";
+    for (var i = 0; i < stories.length; i++) {
+        var before = String(stories[i].contents);
+        var line = parseIssueLine(before);
+        if (!line) {
             continue;
         }
-        var variable;
-        try {
-            variable = doc.textVariables.itemByName(name);
-            if (!variable.isValid) {
-                throw new Error("not found");
+        // Справа наліво, щоб не збились позиції ще не замінених частин.
+        if (date) {
+            if (line.date) {
+                replaceInStory(
+                    stories[i], line.date,
+                    (date.day < 10 ? "0" : "") + date.day + "." +
+                    (date.month < 10 ? "0" : "") + date.month + "." + date.year
+                );
+            } else {
+                replaceInStory(stories[i], line.year, date.year);
+                replaceInStory(stories[i], line.month, MONTH_NAMES[date.month - 1]);
             }
-        } catch (e) {
-            log(
-                "Змінна колонтитула '" + name + "' відсутня в документі — пропущено. " +
-                "Створіть її вручну один раз (Type > Text Variables)."
-            );
-            continue;
         }
-        variable.variableOptions.contents = String(pairs[name]);
+        if (hasNumber) {
+            if (line.total) {
+                replaceInStory(stories[i], line.total, nextTotal(line, meta));
+                if (updated === 0 && !meta.totalNumber &&
+                    Number(meta.issueNumber) < Number(line.number.value)) {
+                    ATTENTION.push("шапка: номер почався з початку року -- перевірте наскрізний номер у дужках.");
+                }
+            }
+            replaceInStory(stories[i], line.number, String(Number(meta.issueNumber)));
+        }
+        updated++;
+        example = before + " -> " + stories[i].contents;
+    }
+    if (updated === 0) {
+        ATTENTION.push("шапка: рядок із номером і датою випуску не знайдено.");
+    } else {
+        log("Шапка: оновлено рядків випуску: " + updated + " (" + example + ").");
     }
 }
 
@@ -924,8 +1048,7 @@ function findArticleByRole(articles, role) {
 
 /**
  * Переприв'язує фото у фреймі на файл статті. Якщо статті фото не надали,
- * старе фото лишається на місці (фотофрейми самі не прибираються),
- * тож про це обов'язково попереджаємо.
+ * старе лишається на місці, тож про це обов'язково попереджаємо.
  */
 function replacePhoto(frameItem, article, pageNumber) {
     if (!article.image_path) {
@@ -936,6 +1059,7 @@ function replacePhoto(frameItem, article, pageNumber) {
     }
     try {
         frameItem.allGraphics[0].itemLink.relink(new File(article.image_path));
+        fillPhotoFrame(frameItem);
         log(
             "[Рівень 2] Сторінка " + pageNumber + ", стаття '" + article.slug +
             "': фото переприв'язано на " + article.image_path + "."
@@ -972,6 +1096,119 @@ function fillPage1Frame(page, hexId, parts, label, pageNumber, ctx) {
 }
 
 /**
+ * Чи стоять заголовок, фото й текст головної статті одне під одним, і чи
+ * немає між ними нічого чужого -- тобто чи безпечно рухати межі між ними.
+ */
+function isPage1Column(page, headline, photo, body) {
+    var top = itemBounds(headline);
+    var middle = itemBounds(photo);
+    var bottom = itemBounds(body);
+    if (top[2] > middle[0] + LAYOUT_TOLERANCE || middle[2] > bottom[0] + LAYOUT_TOLERANCE) {
+        return false;
+    }
+    var own = {};
+    var items = [headline, photo, body];
+    for (var i = 0; i < items.length; i++) {
+        own["i" + items[i].id] = true;
+        if (isLocked(items[i])) {
+            return false;
+        }
+    }
+    var area = [top[0], bottom[1], bottom[2], bottom[3]];
+    var all = page.pageItems.everyItem().getElements();
+    for (i = 0; i < all.length; i++) {
+        if (!own["i" + all[i].id] && !isHidden(all[i]) && boundsOverlap(itemBounds(all[i]), area)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Головна стаття сторінки 1: заголовок, під ним фото на всю ширину, під ним
+ * текст. Якщо тексту затісно, фото підрізається по висоті, а в крайньому разі
+ * прибирається.
+ */
+function applyPage1Main(page, layout, article, pageNumber, ctx) {
+    var photo = findPage1Frame(page, layout.main_photo_frame_id, "головне фото", pageNumber);
+    var headline = findPage1Frame(
+        page, layout.main_headline_frame_id, "заголовок головної статті", pageNumber
+    );
+    var body = findPage1Frame(page, layout.main_body_frame_id, "текст головної статті", pageNumber);
+    var titleParts = [headlinePart(article)];
+    var textParts = bodyParts(article, true);
+
+    if (photo) {
+        replacePhoto(photo, article, pageNumber);
+    }
+    if (headline) {
+        insertParts(headline, titleParts, ctx);
+    }
+    if (body) {
+        insertParts(body, textParts, ctx);
+    }
+    if (photo && headline && body && isPage1Column(page, headline, photo, body)) {
+        sharePage1Column(headline, photo, body, function () {
+            narrowText(body, textParts, ctx.minScale);
+        }, article, pageNumber);
+    }
+    if (headline && !fitFrameText(headline, titleParts, ctx)) {
+        noteAttention(pageNumber, "заголовок головної статті -- текст не поміщається у фрейм.");
+    }
+    if (body && !fitFrameText(body, textParts, ctx)) {
+        noteAttention(pageNumber, "текст головної статті -- текст не поміщається у фрейм.");
+    }
+}
+
+function sharePage1Column(headline, photo, body, narrowBody, article, pageNumber) {
+    var top = itemBounds(headline)[0];
+    var bottom = itemBounds(body)[2];
+    var photoBox = itemBounds(photo);
+    var photoHeight = photoBox[2] - photoBox[0];
+    var gapAbove = photoBox[0] - itemBounds(headline)[2];
+    var gapBelow = itemBounds(body)[0] - photoBox[2];
+
+    var restoreWrap = suspendWrap([photo]);
+    var titleHeight, textHeight;
+    try {
+        titleHeight = settleHeight(headline, (bottom - top) / 2);
+        var forText = bottom - top - titleHeight - gapAbove - gapBelow;
+        body.move(undefined, [0, top - itemBounds(body)[0]]);
+        textHeight = neededHeight(body, bottom - top);
+        if (textHeight > forText - photoHeight) {
+            narrowBody();
+            textHeight = neededHeight(body, bottom - top);
+        }
+    } finally {
+        restoreWrap();
+    }
+
+    var newHeight = Math.min(photoHeight, forText - textHeight);
+    var textTop;
+    if (newHeight < photoHeight * MIN_PAGE1_PHOTO_SHARE) {
+        photo.remove();
+        textTop = top + titleHeight + gapAbove;
+        noteAttention(
+            pageNumber, "текст не поміщався, тому прибрано ГОЛОВНЕ фото" +
+            (article.image_path ? " (" + fileName(article.image_path) + ")." : ".")
+        );
+    } else {
+        var photoTop = top + titleHeight + gapAbove;
+        photo.geometricBounds = [photoTop, photoBox[1], photoTop + newHeight, photoBox[3]];
+        textTop = photoTop + newHeight + gapBelow;
+        if (newHeight < photoHeight) {
+            fillPhotoFrame(photo);
+            noteAttention(
+                pageNumber, "головне фото підрізано по висоті до " +
+                Math.round(100 * newHeight / photoHeight) + "%, щоб помістився текст."
+            );
+        }
+    }
+    var box = itemBounds(body);
+    body.geometricBounds = [textTop, box[1], bottom, box[3]];
+}
+
+/**
  * Спеціальна обробка сторінки 1 МІФ (status="planned_page1_special"). На
  * відміну від сторінок 2-7 тут не геометричне групування, а фіксовані IDML
  * Self ID з profiles/mif.yaml.page1_layout: на сторінці ~38 текстових фреймів
@@ -992,20 +1229,7 @@ function applyMifPage1Special(page, pagePlan, ctx) {
 
     var mainArticle = findArticleByRole(pagePlan.articles, "main");
     if (mainArticle && mainArticle.title && mainArticle.body) {
-        var photoFrame = findPage1Frame(
-            page, layout.main_photo_frame_id, "головне фото", pagePlan.page
-        );
-        if (photoFrame) {
-            replacePhoto(photoFrame, mainArticle, pagePlan.page);
-        }
-        fillPage1Frame(
-            page, layout.main_headline_frame_id, [headlinePart(mainArticle)],
-            "заголовок головної статті", pagePlan.page, ctx
-        );
-        fillPage1Frame(
-            page, layout.main_body_frame_id, bodyParts(mainArticle, true),
-            "текст головної статті", pagePlan.page, ctx
-        );
+        applyPage1Main(page, layout, mainArticle, pagePlan.page, ctx);
     } else {
         noteAttention(pagePlan.page, "немає повного тексту головної статті -- її не змінено.");
     }
@@ -1055,6 +1279,226 @@ function planArticleFill(cluster, article, ctx) {
         return fills;
     }
     return null;
+}
+
+// ---------------------------------------------------------------------------
+// Фото: зменшити, потім прибрати, потім попросити людину (docs/requirements.md,
+// розд. 4). Нижня межа розміру -- найменші фото, які верстальниця ставила до
+// статей у MIF 7-10 (висота від 86 pt, ширина від 130 pt).
+// ---------------------------------------------------------------------------
+
+var MIN_PHOTO_HEIGHT = 85;
+var MIN_PHOTO_WIDTH = 130;
+// Головне фото сторінки 1 стоїть на всю ширину колонки, тому його лише
+// підрізають по висоті -- не більш як до цієї частки.
+var MIN_PAGE1_PHOTO_SHARE = 0.5;
+
+function fileName(path) {
+    return String(path).replace(/^.*[\\\/]/, "");
+}
+
+/**
+ * Заповнює фрейм зображенням без спотворення, зайве обрізається порівну.
+ */
+function fillPhotoFrame(item) {
+    item.fit(FitOptions.FILL_PROPORTIONALLY);
+    item.fit(FitOptions.CENTER_CONTENT);
+}
+
+/**
+ * Опис фото для зменшення: початковий розмір, межа, край, що лишається на
+ * місці. Фото верстальниці майже завжди притулені правим краєм до колонки,
+ * тож рухаємо лівий -- хіба що фото стоїть біля лівого краю тексту.
+ */
+function describePhoto(item, textItem, article, isOld) {
+    var b = itemBounds(item);
+    var width = b[3] - b[1];
+    var height = b[2] - b[0];
+    return {
+        item: item,
+        article: article,
+        isOld: isOld,
+        width: width,
+        height: height,
+        keepLeft: Math.abs(b[1] - itemBounds(textItem)[1]) < 5,
+        minPercent: Math.min(
+            100, Math.ceil(100 * Math.max(MIN_PHOTO_HEIGHT / height, MIN_PHOTO_WIDTH / width))
+        ),
+        percent: 100
+    };
+}
+
+function scalePhoto(photo, percent) {
+    percent = Math.max(percent, photo.minPercent);
+    if (percent === photo.percent) {
+        return;
+    }
+    var b = itemBounds(photo.item);
+    var width = photo.width * percent / 100;
+    photo.item.geometricBounds = [
+        b[0],
+        photo.keepLeft ? b[1] : b[3] - width,
+        b[0] + photo.height * percent / 100,
+        photo.keepLeft ? b[1] + width : b[3]
+    ];
+    photo.percent = percent;
+}
+
+function scalePhotos(photos, percent) {
+    for (var i = 0; i < photos.length; i++) {
+        scalePhoto(photos[i], percent);
+    }
+}
+
+/**
+ * Звільняє місце для тексту за рахунок фото. fits() каже, чи все вже
+ * поміщається; removePhoto(photo) прибирає фото з документа.
+ *
+ * Спершу зникають старі фото без заміни, далі всі фото зменшуються однаково --
+ * рівно настільки, наскільки треба. Якщо й найменших замало, прибирається
+ * найменше фото, решта повертається до повного розміру, і все спочатку.
+ */
+function makeRoomWithPhotos(photos, fits, removePhoto, pageNumber) {
+    function drop(index) {
+        var photo = photos.splice(index, 1)[0];
+        removePhoto(photo);
+        noteAttention(
+            pageNumber, "текст не поміщався, тому прибрано " + (photo.isOld
+                ? "старе фото біля статті '" + photo.article.slug + "'."
+                : "фото статті '" + photo.article.slug + "' (" + fileName(photo.article.image_path) + ").")
+        );
+    }
+
+    for (var i = photos.length - 1; i >= 0; i--) {
+        if (photos[i].isOld) {
+            drop(i);
+            if (fits()) {
+                return true;
+            }
+        }
+    }
+
+    while (photos.length > 0) {
+        scalePhotos(photos, 0); // кожне -- до власної межі
+        if (fits()) {
+            var low = 0; // тут поміщається
+            var high = 100; // тут -- ні
+            while (high - low > 1) {
+                var middle = Math.floor((low + high) / 2);
+                scalePhotos(photos, middle);
+                if (fits()) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            scalePhotos(photos, low);
+            for (i = 0; i < photos.length; i++) {
+                if (photos[i].percent < 100) {
+                    fillPhotoFrame(photos[i].item);
+                    noteAttention(
+                        pageNumber, "фото статті '" + photos[i].article.slug + "' зменшено до " +
+                        photos[i].percent + "%, щоб помістився текст."
+                    );
+                }
+            }
+            return fits();
+        }
+        var smallest = 0;
+        for (i = 1; i < photos.length; i++) {
+            if (photos[i].width * photos[i].height <
+                photos[smallest].width * photos[smallest].height) {
+                smallest = i;
+            }
+        }
+        drop(smallest);
+        scalePhotos(photos, 100);
+        if (fits()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function boundsOverlap(a, b) {
+    return Math.min(a[2], b[2]) - Math.max(a[0], b[0]) > LAYOUT_TOLERANCE &&
+        xOverlap(a[1], a[3], b[1], b[3]) > LAYOUT_TOLERANCE;
+}
+
+/**
+ * Прибирає фото і з документа, і з опису місця та кластера.
+ */
+function forgetPhoto(item, slot, cluster) {
+    var i;
+    for (i = cluster.members.length - 1; i >= 0; i--) {
+        if (cluster.members[i].item === item) {
+            cluster.members.splice(i, 1);
+        }
+    }
+    if (slot) {
+        for (i = slot.photos.length - 1; i >= 0; i--) {
+            if (slot.photos[i] === item) {
+                slot.photos.splice(i, 1);
+            }
+        }
+    }
+    item.remove();
+}
+
+/**
+ * Попереджає про старі фото, що дожили до кінця верстки сторінки.
+ */
+function reportOldPhotos(cluster, article, pagePlan) {
+    var unused = pagePlan.unused_photos || [];
+    for (var i = 0; i < cluster.members.length; i++) {
+        if (cluster.members[i].kind === "photo" && (!article.image_path ||
+            cluster.members[i].item !== findMemberByRole(cluster, "photo").item)) {
+            noteAttention(
+                pagePlan.page, "для статті '" + article.slug + "' немає фото -- у фреймі " +
+                "лишилось СТАРЕ фото." + (unused.length > 0
+                    ? " Невикористані файли цієї сторінки: " + unused.join(", ") + "." : "")
+            );
+        }
+    }
+}
+
+/**
+ * Ставить нові фото й вирішує долю старих. Старе фото без заміни прибирається,
+ * але лише якщо скрипт розуміє сторінку (є slot) і в папці немає
+ * невикористаних фото: інакше, найімовірніше, просто не збіглася назва файлу,
+ * і фрейм ще знадобиться. Повертає описи фото, що лишились.
+ */
+function updatePhotos(cluster, slot, article, pagePlan) {
+    var kept = [];
+    var textItem = slot ? bodyPiece(slot) : cluster.headline.item;
+    var unused = pagePlan.unused_photos || [];
+    var members = cluster.members.slice(0);
+    var placed = false;
+    for (var i = 0; i < members.length; i++) {
+        if (members[i].kind !== "photo") {
+            continue;
+        }
+        var item = members[i].item;
+        if (!placed && article.image_path) {
+            placed = true;
+            replacePhoto(item, article, pagePlan.page);
+            kept.push(describePhoto(item, textItem, article, false));
+        } else if (slot && unused.length === 0) {
+            forgetPhoto(item, slot, cluster);
+            noteAttention(
+                pagePlan.page, "прибрано старе фото біля статті '" + article.slug +
+                "': нового для неї немає."
+            );
+        } else {
+            kept.push(describePhoto(item, textItem, article, true));
+        }
+    }
+    if (article.image_path && !placed) {
+        noteAttention(
+            pagePlan.page, "у шаблоні немає місця під фото статті '" + article.slug + "'."
+        );
+    }
+    return kept;
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,15 +1860,15 @@ function textFits(item) {
 }
 
 /**
- * Найменша висота (з точністю до 1 pt), за якої текст поміщається; maxHeight,
- * якщо не поміщається й тоді.
+ * Найменша висота (з точністю до 1 pt), за якої текст поміщається; трохи більше
+ * за maxHeight, якщо не поміщається й тоді -- щоб це не сплутали з "саме враз".
  */
 function neededHeight(item, maxHeight) {
     var low = 0;
     var high = Math.ceil(maxHeight);
     setHeight(item, high);
     if (!textFits(item)) {
-        return maxHeight;
+        return maxHeight + 1;
     }
     while (high - low > 1) {
         var middle = Math.floor((low + high) / 2);
@@ -1439,9 +1883,22 @@ function neededHeight(item, maxHeight) {
 }
 
 /**
+ * Дає окремому фрейму заголовка чи ліда остаточну висоту: шаблонну, якщо вона
+ * підходить, або нову, якщо змінилась кількість рядків. Повертає її.
+ */
+function settleHeight(item, maxHeight) {
+    var height = itemBounds(item)[2] - itemBounds(item)[0];
+    var need = neededHeight(item, maxHeight);
+    if (need <= height && need > height * 0.6) {
+        need = height;
+    }
+    setHeight(item, need);
+    return need;
+}
+
+/**
  * Скільки висоти треба статті. Окремі фрейми заголовка й ліда при цьому
- * отримують свою остаточну висоту: шаблонну, якщо вона підходить, або нову,
- * якщо змінилась кількість рядків.
+ * отримують свою остаточну висоту.
  */
 function measureSlot(slot, maxHeight) {
     var used = 0;
@@ -1454,14 +1911,10 @@ function measureSlot(slot, maxHeight) {
         var restoreWrap = suspendWrap(slot.photos);
         var need;
         try {
-            need = neededHeight(piece, maxHeight / 2);
+            need = settleHeight(piece, maxHeight / 2);
         } finally {
             restoreWrap();
         }
-        if (need <= height && need > height * 0.6) {
-            need = height;
-        }
-        setHeight(piece, need);
         // Решта статті (з фото) -- слідом за новим низом цього фрейму.
         var shift = need - height;
         var rest = slot.pieces.slice(i + 1).concat(slot.photos);
@@ -1504,8 +1957,9 @@ function suspendWrap(photos) {
  * справді займає їхній текст разом із фото. Викликається після вставки тексту.
  * Якщо всім разом затісно, спершу narrowText() звужує текст усіх статей до
  * дозволеної межі, і ділимо ще раз: одні статті мають запас, інші вже ні.
+ * Якщо затісно й тоді -- makeRoom(fits) звільняє місце за рахунок фото.
  */
-function shareHeight(layout, pageNumber, narrowText) {
+function shareHeight(layout, pageNumber, narrowText, makeRoom) {
     var rows = layout.rows;
     var top = layout.bounds[0];
     var pageHeight = layout.bounds[2] - top;
@@ -1515,6 +1969,12 @@ function shareHeight(layout, pageNumber, narrowText) {
     if (total > available) {
         narrowText();
         total = measureRows(layout, slots, top, pageHeight);
+    }
+    if (total > available) {
+        makeRoom(function () {
+            total = measureRows(layout, slots, top, pageHeight);
+            return total <= available;
+        });
     }
 
     var cursor = top;
@@ -1693,6 +2153,15 @@ function applyArticlesToPage(page, pagePlan, ctx) {
         );
     }
 
+    var photosByArticle = [];
+    var allPhotos = [];
+    for (i = 0; i < articles.length; i++) {
+        photosByArticle.push(
+            updatePhotos(clusters[i], layout ? slots[i] : null, articles[i], pagePlan)
+        );
+        allPhotos = allPhotos.concat(photosByArticle[i]);
+    }
+
     if (layout) {
         for (i = 0; i < slots.length; i++) {
             if (slots[i].isCopy) {
@@ -1709,16 +2178,54 @@ function applyArticlesToPage(page, pagePlan, ctx) {
                     narrowText(narrow.frame.item, narrow.parts, ctx.minScale);
                 }
             }
+        }, function (fits) {
+            makeRoomWithPhotos(allPhotos, fits, function (photo) {
+                for (var a = 0; a < slots.length; a++) {
+                    if (articles[a] === photo.article) {
+                        forgetPhoto(photo.item, slots[a], clusters[a]);
+                    }
+                }
+            }, pagePlan.page);
         });
+    }
+
+    function articleFits(index) {
+        var fits = true;
+        for (var p = 0; p < fillsByArticle[index].length; p++) {
+            fits = fitFrameText(
+                fillsByArticle[index][p].frame.item, fillsByArticle[index][p].parts, ctx
+            ) && fits;
+        }
+        return fits;
+    }
+
+    // Коли межі статей не рухаються, допомогти може лише власне фото статті --
+    // і лише те, що справді стоїть на її тексті.
+    function freeOwnPhotos(index) {
+        var own = [];
+        for (var p = 0; p < photosByArticle[index].length; p++) {
+            for (var q = 0; q < fillsByArticle[index].length; q++) {
+                if (boundsOverlap(
+                    itemBounds(photosByArticle[index][p].item),
+                    itemBounds(fillsByArticle[index][q].frame.item)
+                )) {
+                    own.push(photosByArticle[index][p]);
+                    break;
+                }
+            }
+        }
+        return makeRoomWithPhotos(own, function () {
+            return articleFits(index);
+        }, function (photo) {
+            forgetPhoto(photo.item, null, clusters[index]);
+        }, pagePlan.page);
     }
 
     for (i = 0; i < articles.length; i++) {
         var article = articles[i];
-        var fits = true;
-        for (var p = 0; p < fillsByArticle[i].length; p++) {
-            fits = fitFrameText(
-                fillsByArticle[i][p].frame.item, fillsByArticle[i][p].parts, ctx
-            ) && fits;
+        var fits = articleFits(i);
+        if (!fits && !layout) {
+            fits = freeOwnPhotos(i);
         }
         log(
             "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug +
@@ -1727,15 +2234,7 @@ function applyArticlesToPage(page, pagePlan, ctx) {
         if (!fits) {
             noteAttention(pagePlan.page, "стаття '" + article.slug + "' не поміщається у фрейм.");
         }
-
-        var photo = findMemberByRole(clusters[i], "photo");
-        if (photo) {
-            replacePhoto(photo.item, article, pagePlan.page);
-        } else if (article.image_path) {
-            noteAttention(
-                pagePlan.page, "у шаблоні немає місця під фото статті '" + article.slug + "'."
-            );
-        }
+        reportOldPhotos(clusters[i], article, pagePlan);
     }
 }
 
@@ -1764,7 +2263,7 @@ function main() {
 
     var meta = promptForIssueMeta();
     var doc = app.open(docFile);
-    setRunningHeaderVariables(doc, meta.issueDate, meta.issueNumber);
+    updateIssueLines(doc, meta);
 
     // Документи газет міряються в міліметрах; тут усі відстані -- у пунктах.
     var previousUnit = app.scriptPreferences.measurementUnit;

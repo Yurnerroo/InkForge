@@ -56,7 +56,7 @@
     <label for="issueNumber">Номер випуску (необов'язково)</label>
     <input id="issueNumber" type="text" placeholder="40" />
 
-    <label for="totalPublishes">Наскрізний номер випуску (необов'язково, для назви PDF)</label>
+    <label for="totalPublishes">Наскрізний номер випуску (необов'язково: у дужках біля номера і в назві PDF)</label>
     <input id="totalPublishes" type="text" placeholder="125" />
 
     <label for="pdfPath">Куди зберегти друк-PDF (необов'язково для кроку 4)</label>
@@ -235,6 +235,7 @@ document.getElementById("btnExecute").addEventListener("click", async () => {
       indd_path: inddPath,
       issue_date: issueDate,
       issue_number: issueNumber,
+      total_publishes: document.getElementById("totalPublishes").value || null,
     });
     let statusText = "OK — див. вивід нижче";
     if (data.fonts_provisioned) {

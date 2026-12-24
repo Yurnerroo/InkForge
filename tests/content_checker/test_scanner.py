@@ -60,6 +60,7 @@ def test_scan_issue_flags_photo_without_text(tmp_path: Path) -> None:
 
     issue = scan_issue(tmp_path)
 
+    assert sorted(issue.pages[0].unused_photos) == ["2.jpg", "2_2_photo-only.jpg"]
     # Neither photo is an article, and each report names the text to match.
     assert [a.slug for a in issue.pages[0].articles] == ["sport"]
     for name in ("2_2_photo-only.jpg", "2.jpg"):
@@ -75,6 +76,7 @@ def test_scan_issue_flags_unsupported_photo_format(tmp_path: Path) -> None:
 
     issue = scan_issue(tmp_path)
 
+    assert issue.pages[0].unused_photos == ["2_1_sport.webp"]
     assert any("2_1_sport.webp" in w and ".webp не підтримується" in w for w in issue.all_warnings)
 
 

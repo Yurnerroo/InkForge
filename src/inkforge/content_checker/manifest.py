@@ -22,6 +22,7 @@ def build_manifest(issue: IssueContent) -> dict[str, Any]:
                 "page": page.page,
                 "total_word_count": page.total_word_count,
                 "folder_warnings": list(page.folder_warnings),
+                "unused_photos": list(page.unused_photos),
                 "articles": [_article_to_dict(article) for article in page.articles],
             }
             for page in issue.pages

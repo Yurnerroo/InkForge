@@ -112,6 +112,7 @@ def run_layout_script(
     script_path: Path,
     issue_date: str | None = None,
     issue_number: str | None = None,
+    total_number: str | None = None,
 ) -> str:
     """Запускає ``script_path`` (inkforge_layout.jsx) всередині InDesign.
 
@@ -145,8 +146,13 @@ def run_layout_script(
         script_args["issueDate"] = issue_date
     if issue_number:
         script_args["issueNumber"] = issue_number
+    if total_number:
+        script_args["totalNumber"] = total_number
 
     try:
+        # InDesign пам'ятає аргументи між запусками: без очищення порожнє поле
+        # номера означало б номер із минулого разу.
+        app.ScriptArgs.Clear()
         for key, value in script_args.items():
             app.ScriptArgs.SetValue(key, value)
         result = app.DoScript(str(script_path), win32com.constants.idJavascript)

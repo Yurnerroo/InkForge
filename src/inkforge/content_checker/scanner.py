@@ -90,6 +90,7 @@ def _scan_page_folder(folder: Path) -> PageContent:
         elif suffix in IMAGE_EXTENSIONS:
             grouped.setdefault(stem, {})["image"] = file
         elif suffix in UNSUPPORTED_IMAGE_EXTENSIONS:
+            page.unused_photos.append(file.name)
             page.folder_warnings.append(
                 f"Фото '{file.name}' пропущено: формат {suffix} не підтримується. "
                 "Збережіть його як .jpg, .png або .tif з тією самою назвою."
@@ -182,6 +183,7 @@ def _scan_page_folder(folder: Path) -> PageContent:
             page.articles.append(article)
 
     page.articles.sort(key=lambda a: (a.order, a.sub_order))
+    page.unused_photos.extend(photo.name for photo in unmatched_photos)
     _warn_about_unmatched_photos(page, unmatched_photos)
     return page
 

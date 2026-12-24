@@ -82,6 +82,9 @@ def test_successful_run_sets_script_args_and_calls_doscript(
         def SetValue(self, key: str, value: str) -> None:  # noqa: N802 - COM naming
             set_values[key] = value
 
+        def Clear(self) -> None:  # noqa: N802
+            set_values.clear()
+
     class FakeApp:
         ScriptArgs = FakeScriptArgs()
 
@@ -92,12 +95,16 @@ def test_successful_run_sets_script_args_and_calls_doscript(
     fake_client.gencache = types.SimpleNamespace(EnsureDispatch=lambda _name: FakeApp())
     fake_client.constants = types.SimpleNamespace(idJavascript="javascript")
 
+    # InDesign keeps arguments from the previous run; they must not leak into this one.
+    set_values["pdfPath"] = "stale"
+
     result = indesign_bridge.run_layout_script(
         indd_path,
         plan_path,
         script_path,
         issue_date="2026-10-01",
         issue_number="40",
+        total_number="949",
     )
 
     assert result == "OK"
@@ -106,6 +113,7 @@ def test_successful_run_sets_script_args_and_calls_doscript(
         "planPath": str(plan_path),
         "issueDate": "2026-10-01",
         "issueNumber": "40",
+        "totalNumber": "949",
     }
 
 
@@ -199,7 +207,9 @@ def test_connect_falls_back_to_versioned_prog_id(
     script_path.write_text("", encoding="utf-8")
 
     class FakeApp:
-        ScriptArgs = types.SimpleNamespace(SetValue=lambda key, value: None)
+        ScriptArgs = types.SimpleNamespace(
+            Clear=lambda: None, SetValue=lambda key, value: None
+        )
 
         def DoScript(self, script: str, language: object) -> str:  # noqa: N802
             return "OK"

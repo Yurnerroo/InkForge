@@ -78,10 +78,15 @@ def _run(
     **plan: Any,
 ) -> dict[str, Any]:
     status = plan.pop("status", "planned")
+    script_args = plan.pop("script_args", {})
+    unused_photos = plan.pop("unused_photos", [])
     doc_path = tmp_path / "doc.json"
     plan_path = tmp_path / "plan.json"
     doc_path.write_text(
-        json.dumps({"styles": STYLES, "pages": [page], "stories": stories}), encoding="utf-8"
+        json.dumps(
+            {"styles": STYLES, "pages": [page], "stories": stories, "scriptArgs": script_args}
+        ),
+        encoding="utf-8",
     )
     full_plan = {
         "newspaper_id": "mif",
@@ -89,7 +94,9 @@ def _run(
         "inline_headline_min_point_size": 12,
         "min_horizontal_scale": 97,
         "max_horizontal_scale": 102,
-        "pages": [{"page": 1, "status": status, "articles": articles}],
+        "pages": [
+            {"page": 1, "status": status, "articles": articles, "unused_photos": unused_photos}
+        ],
         **plan,
     }
     plan_path.write_text(json.dumps(full_plan), encoding="utf-8")
@@ -579,3 +586,227 @@ def test_footer_below_the_articles_is_ignored(tmp_path: Path) -> None:
     assert sorted(_frames(out)) == [1, 3, 4, 5]
     assert _frames(out)[5]["bounds"] == [800, 20, 815, 500]
     assert _texts(out["stories"]["imprint"]) == ["Газета, наклад"]
+
+
+# --- Photos ----------------------------------------------------------------
+
+
+def _one_article(length: int, photo: list[int] | None = None) -> tuple[dict[str, Any], Any]:
+    page = {
+        "textFrames": [_frame(1, "s", 62, 462, columns=3)],
+        "photos": [{"id": 9, "bounds": photo or [100, 240, 300, 500], "link": "old.jpg"}],
+    }
+    return page, {"s": [_headline(), _body(length)]}
+
+
+def _photos(out: dict[str, Any]) -> list[dict[str, Any]]:
+    return out["frames"][0]["photos"]
+
+
+def test_photo_shrinks_only_as_much_as_the_text_needs(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_one_article(1000), 2900)
+
+    (photo,) = _photos(out)
+    top, left, bottom, right = photo["bounds"]
+    assert 85 <= bottom - top < 200
+    assert (right - left) / (bottom - top) == pytest.approx(260 / 200)
+    assert (top, right) == (100, 500)  # stays against the column edge it touched
+    assert photo["fitted"]
+    _assert_tidy(out, 62, 462)
+    # One percent bigger and the text would not fit.
+    free = (480 * 400 - (right - left) * (bottom - top)) / (480 * 400)
+    assert free < 0.96
+    assert "зменшено до" in out["log"]
+
+
+def test_photo_is_removed_when_shrinking_is_not_enough(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_one_article(1000), 3480)
+
+    assert _photos(out) == []
+    _assert_tidy(out, 62, 462)
+    assert "прибрано фото статті 'n1' (n1.jpg)" in out["log"]
+    assert "не поміщається" not in out["log"]
+
+
+def test_text_too_long_even_without_photos_is_flagged(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_one_article(1000), 5000)
+
+    assert _photos(out) == []
+    assert "стаття 'n1' не поміщається у фрейм" in out["log"]
+
+
+def test_photo_keeps_its_size_when_the_text_fits(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_one_article(1000), 1500)
+
+    (photo,) = _photos(out)
+    assert photo["bounds"] == [100, 240, 300, 500]
+    assert photo["fitted"]
+    assert photo["link"] == "n1.jpg"
+
+
+def test_smaller_photo_goes_first(tmp_path: Path) -> None:
+    page = {
+        "textFrames": [_frame(1, "a", 62, 300, columns=2), _frame(2, "b", 316, 792, columns=3)],
+        "photos": [
+            {"id": 8, "bounds": [90, 300, 200, 500], "link": "a.jpg"},
+            {"id": 9, "bounds": [350, 200, 550, 500], "link": "b.jpg"},
+        ],
+    }
+    stories = {"a": [_headline(), _body(1000)], "b": [_headline(), _body(2000)]}
+
+    out = _run_slots(tmp_path, page, stories, 3030, 3030)
+
+    assert [p["id"] for p in _photos(out)] == [9]
+    _assert_tidy(out)
+
+
+def test_old_photo_without_a_replacement_is_removed(tmp_path: Path) -> None:
+    page, stories = _one_article(1000)
+
+    out = _run(tmp_path, page, stories, [_article("n1")], flexible_article_slots=True)
+
+    assert _photos(out) == []
+    assert "прибрано старе фото біля статті 'n1'" in out["log"]
+
+
+def test_old_photo_stays_while_the_page_has_unused_files(tmp_path: Path) -> None:
+    """A misnamed file most likely belongs there, so the frame is still needed."""
+
+    page, stories = _one_article(1000)
+
+    out = _run(
+        tmp_path, page, stories, [_article("n1")],
+        flexible_article_slots=True, unused_photos=["7_1.jpg"],
+    )
+
+    assert [p["link"] for p in _photos(out)] == ["old.jpg"]
+    assert "СТАРЕ фото. Невикористані файли цієї сторінки: 7_1.jpg" in out["log"]
+
+
+def test_old_photo_never_costs_text_its_place(tmp_path: Path) -> None:
+    page, stories = _one_article(1000)
+    article = _article("n1", body=_body(3000)["runs"][0]["text"], subheading_indices=[])
+
+    out = _run(
+        tmp_path, page, stories, [article], flexible_article_slots=True, unused_photos=["7.jpg"]
+    )
+
+    assert _photos(out) == []
+    assert "прибрано старе фото" in out["log"]
+    assert "лишилось СТАРЕ фото" not in out["log"]
+    _assert_tidy(out, 62, 462)
+
+
+def test_photo_shrinks_in_place_when_slots_are_fixed(tmp_path: Path) -> None:
+    page, stories = _one_article(1000)
+    page["photos"].append({"id": 7, "bounds": [500, 20, 700, 300], "link": "elsewhere.jpg"})
+
+    out = _run_slots(tmp_path, page, stories, 2900, flexible_article_slots=False)
+
+    photos = {p["id"]: p for p in _photos(out)}
+    assert photos[9]["bounds"][2] < 300
+    assert photos[7]["bounds"] == [500, 20, 700, 300]  # not on the text, cannot help it
+    assert _frames(out)[1]["bounds"] == [62, 20, 462, 500]
+    assert not _frames(out)[1]["overflows"]
+
+
+def _run_page1(tmp_path: Path, length: int) -> dict[str, Any]:
+    page = {
+        "textFrames": [
+            {"id": 0x10, "story": "head", "bounds": [185, 23, 230, 333]},
+            {"id": 0x11, "story": "main", "bounds": [470, 23, 728, 333], "columns": 2},
+            {"id": 0x12, "story": "storm", "bounds": [477, 348, 729, 516]},
+        ],
+        "photos": [{"id": 0x13, "bounds": [240, 23, 460, 333], "link": "old.jpg"}],
+    }
+    stories = {
+        "head": [_headline()],
+        "main": [OLD_LEAD, _body(1200)],
+        "storm": [_headline(pointSize=14), _body(400)],
+    }
+    main = _article(
+        "main", role="main", image_path="new.jpg",
+        body=_body(length)["runs"][0]["text"], subheading_indices=[],
+    )
+    return _run(
+        tmp_path, page, stories, [main],
+        status="planned_page1_special",
+        page1_layout={
+            "main_photo_frame_id": "13",
+            "main_headline_frame_id": "10",
+            "main_body_frame_id": "11",
+            "storm_forecast_frame_id": "12",
+        },
+    )
+
+
+def test_page_1_photo_is_cropped_to_make_room(tmp_path: Path) -> None:
+    out = _run_page1(tmp_path, 1800)
+
+    (photo,) = _photos(out)
+    top, left, bottom, right = photo["bounds"]
+    assert (left, right) == (23, 333)
+    assert 110 <= bottom - top < 220
+    assert photo["fitted"] and photo["wrap"] == "BoundingBox"
+    body = _frames(out)[0x11]
+    assert body["bounds"][0] == pytest.approx(bottom + 10)
+    assert body["bounds"][2] == 728
+    assert not body["overflows"]
+    assert _frames(out)[0x12]["bounds"] == [477, 348, 729, 516]
+
+
+def test_page_1_photo_goes_only_as_a_last_resort(tmp_path: Path) -> None:
+    assert len(_photos(_run_page1(tmp_path, 1100))) == 1
+
+    out = _run_page1(tmp_path, 2500)
+
+    assert _photos(out) == []
+    assert not _frames(out)[0x11]["overflows"]
+    assert "прибрано ГОЛОВНЕ фото (new.jpg)" in out["log"]
+
+
+# --- Issue number and date -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("old", "args", "new"),
+    [
+        (
+            "№ 9 (124)  / вересень / 2026 /  Ціна – 9 грн. ",
+            {},
+            "№ 10 (125)  / жовтень / 2026 /  Ціна – 9 грн. ",
+        ),
+        ("№ 9,  вересень  2026 р.  ", {}, "№ 10,  жовтень  2026 р.  "),
+        ("№ 9 (918) від 26.02.2026 р.", {"issueDate": "2026-03-05"}, "№ 10 (919) від 05.03.2026 р."),
+        ("№ 9 (918) від 26.02.2026 р.", {"totalNumber": "1000"}, "№ 10 (1000) від 01.10.2026 р."),
+        (
+            "№ 12 (127)  / грудень / 2026 / ",
+            {"issueDate": "2027-01-05", "issueNumber": "1"},
+            "№ 1 (128)  / січень / 2027 / ",
+        ),
+    ],
+    ids=["mif", "dyhovnist", "ty-i-ya", "total-given", "new-year"],
+)
+def test_issue_line_is_updated(
+    tmp_path: Path, old: str, args: dict[str, str], new: str
+) -> None:
+    line = _para("Text", old, pointSize=7.5, fillColor="Paper")
+    stories = {"line": [line], "s": [_headline(), OLD_BODY]}
+    page = {"textFrames": [_frame(5, "line", 10, 30), _frame(1, "s", 60)]}
+
+    out = _run(tmp_path, page, stories, [_article()], script_args=args)
+
+    assert _texts(out["stories"]["line"]) == [new]
+    (run,) = out["stories"]["line"][0]["runs"]  # still one look for the whole line
+    assert (run["pointSize"], run["fillColor"]) == (7.5, "Paper")
+
+
+def test_text_mentioning_an_issue_number_is_not_an_issue_line(tmp_path: Path) -> None:
+    text = "№ 9 нашої газети за вересень 2026 року розповідав про чудову історію. " * 3
+    stories = {"x": [_para("Imprint", text)], "s": [_headline(), OLD_BODY]}
+    page = {"textFrames": [_frame(5, "x", 10, 30), _frame(1, "s", 60)]}
+
+    out = _run(tmp_path, page, stories, [_article()])
+
+    assert _texts(out["stories"]["x"]) == [text]
+    assert "рядок із номером і датою випуску не знайдено" in out["log"]

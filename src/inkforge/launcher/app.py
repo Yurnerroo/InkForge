@@ -55,6 +55,7 @@ class ExecuteRequest(IssueRequest):
     indd_path: str
     issue_date: str | None = None
     issue_number: str | None = None
+    total_publishes: str | None = None
 
 
 class ExportPdfRequest(IssueRequest):
@@ -308,6 +309,7 @@ def create_app(
                 script_path=script_path,
                 issue_date=req.issue_date,
                 issue_number=req.issue_number,
+                total_number=req.total_publishes,
             )
         except indesign_bridge.IndesignBridgeError as exc:
             raise HTTPException(502, str(exc)) from exc

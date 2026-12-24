@@ -72,6 +72,18 @@ class Story {
     if (from < this.chars.length) out.push([from, this.chars.length]);
     return out;
   }
+  // Like the DOM: removing or replacing one character leaves the others' formatting.
+  get characters() {
+    const chars = this.chars;
+    return {
+      length: chars.length,
+      item: (i) => ({
+        get contents() { return chars[i].c; },
+        set contents(text) { chars.splice(i, 1, ...[...text].map((c) => ({ ...chars[i], c }))); },
+        remove() { chars.splice(i, 1); },
+      }),
+    };
+  }
   get paragraphs() { return collection(this.bounds().map(([a, b]) => textRange(this, a, b))); }
 }
 
@@ -202,6 +214,11 @@ class Photo extends PageItem {
     this.textWrapPreferences = { textWrapMode: "BoundingBox", textWrapOffset: [0, 0, 0, 0] };
     this.allGraphics = [{ itemLink: { relink: (file) => { links[this.id] = file.fsName; } } }];
   }
+  // A frame whose picture was not refitted after a change shows up as "fitted: false".
+  fit(option) {
+    if (option === "fill") this.filled = true;
+    if (option === "center" && this.filled) this.fitted = [...this.box];
+  }
   duplicate() { return new Photo(this.page, { id: nextId++, bounds: this.box, link: links[this.id] }); }
 }
 
@@ -221,6 +238,7 @@ const pages = input.pages.map((p) => {
 });
 
 const doc = {
+  stories: { everyItem: () => ({ getElements: () => Object.values(stories) }) },
   pages: collection(pages),
   paragraphStyles: { itemByName: (n) => styles[n] || { isValid: false } },
   characterStyles: { item: () => ({ name: "[None]" }) },
@@ -234,7 +252,9 @@ class FakeFile {
   read() { return fs.readFileSync(this.fsName, "utf8"); }
 }
 
-const args = { docPath: "issue.indd", planPath, issueDate: "2026-10-01", issueNumber: "10" };
+const args = {
+  docPath: "issue.indd", planPath, issueDate: "2026-10-01", issueNumber: "10", ...input.scriptArgs,
+};
 const scriptPreferences = { measurementUnit: "document" };
 const context = vm.createContext({
   $: { writeln() {} },
@@ -242,6 +262,7 @@ const context = vm.createContext({
   FontStatus: { INSTALLED: "INSTALLED" },
   Capitalization: { ALL_CAPS: "AllCaps" },
   TextWrapModes: { NONE: "None" },
+  FitOptions: { FILL_PROPORTIONALLY: "fill", CENTER_CONTENT: "center" },
   MeasurementUnits: { POINTS: "points" },
   confirm: () => true,
   app: {
@@ -278,6 +299,9 @@ const frames = pages.map((page) => ({
   })),
   photos: page.photos.map((f) => ({
     id: f.id, bounds: f.box, link: links[f.id], wrap: f.textWrapPreferences.textWrapMode,
+    fitted: !!f.fitted && [2, 3].every((i) => (
+      Math.abs((f.fitted[i] - f.fitted[i - 2]) - (f.box[i] - f.box[i - 2])) < 0.01
+    )),
   })),
 }));
 process.stdout.write(JSON.stringify({ log, stories: dump, links, frames }));

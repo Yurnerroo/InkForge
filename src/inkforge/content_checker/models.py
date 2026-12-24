@@ -60,6 +60,9 @@ class PageContent:
     folder_warnings: list[str] = field(default_factory=list)
     """Warnings not tied to one specific article, e.g. an unrecognized file
     or a file name that doesn't match the naming convention."""
+    unused_photos: list[str] = field(default_factory=list)
+    """Names of photo files in the folder that no article uses: no text of the
+    same name, or an unsupported format."""
 
     @property
     def total_word_count(self) -> int:

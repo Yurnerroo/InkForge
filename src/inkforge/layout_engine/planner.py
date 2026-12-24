@@ -59,6 +59,7 @@ class PagePlan:
     color_mode: str | None
     articles: list[ArticlePlan] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    unused_photos: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -200,7 +201,14 @@ def _plan_for_page(
         "потребує уточнення після отримання точної геометрії фреймів"
     )
 
-    return PagePlan(page=page_num, status="planned", color_mode=color_mode, articles=articles, notes=notes)
+    return PagePlan(
+        page=page_num,
+        status="planned",
+        color_mode=color_mode,
+        articles=articles,
+        notes=notes,
+        unused_photos=list(page_entry.get("unused_photos") or []),
+    )
 
 
 def _plan_page1_special(
