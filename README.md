@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![InDesign](https://img.shields.io/badge/Adobe_InDesign-ExtendScript-FF3366)
-![Tests](https://img.shields.io/badge/tests-199_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-206_passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **Turns a folder of raw text and photos into a print-ready weekly newspaper, laid out in Adobe InDesign, in a few clicks.**
@@ -41,7 +41,7 @@ flowchart LR
 - **Config-driven engine**: one shared codebase, one YAML profile per newspaper, no newspaper-specific values hardcoded.
 - **Backend driving a desktop app**: a FastAPI service orchestrates InDesign via Windows COM automation.
 - **Real geometry debugging**: found that off-page "pasteboard" content was corrupting frame clustering, and fixed it with a strict page-membership check.
-- **199 tests**, including the InDesign layout script run against a simulated InDesign (needs Node.js), and ones asserting the COM steps fail gracefully when InDesign is unavailable. The connection is faked, so the suite never launches a real InDesign.
+- **206 tests**, including the InDesign layout script run against a simulated InDesign (needs Node.js), and ones asserting the COM steps fail gracefully when InDesign is unavailable. The connection is faked, so the suite never launches a real InDesign.
 - **Shipped in small PRs**, with docs updated alongside the code.
 
 ## Quick start

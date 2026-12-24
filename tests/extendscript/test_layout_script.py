@@ -367,6 +367,10 @@ def _three_rows() -> tuple[dict[str, Any], dict[str, Any]]:
             _frame(4, "m", 474, 792, columns=3),
         ],
         "photos": [{"id": 9, "bounds": [500, 174, 640, 348], "link": "old.jpg"}],
+        "lines": [
+            {"id": 21, "bounds": [272, 20, 272, 500]},
+            {"id": 22, "bounds": [436, 20, 436, 500]},
+        ],
     }
     stories = {
         "a": [_headline("Text", pointSize=20), _body(1500)],
@@ -404,6 +408,10 @@ def _assert_tidy(out: dict[str, Any], top: int = 62, bottom: int = 792) -> None:
             (t1, l1, b1, r1), (t2, l2, b2, r2) = a["bounds"], b["bounds"]
             assert min(b1, b2) <= max(t1, t2) or min(r1, r2) <= max(l1, l2)
     assert all(p["wrap"] == "BoundingBox" for p in out["frames"][0]["photos"])
+    for line in out["frames"][0]["lines"]:
+        top, left, bottom, right = line["bounds"]
+        for t, l, b, r in (f["bounds"] for f in frames):
+            assert not (t < bottom and top < b and l < right and left < r), "line crosses text"
 
 
 def test_smallest_slot_is_removed_when_there_are_fewer_articles(tmp_path: Path) -> None:
@@ -444,7 +452,12 @@ def test_neighbour_widens_when_a_side_by_side_article_goes(tmp_path: Path) -> No
             {"id": 2, "story": "b", "bounds": [262, 20, 446, 330], "columns": 2},
             {"id": 3, "story": "c", "bounds": [262, 345, 446, 500], "columns": 1},
             _frame(4, "m", 461, 760, columns=3),
-        ]
+        ],
+        "lines": [
+            {"id": 21, "bounds": [253, 20, 253, 500]},
+            {"id": 23, "bounds": [262, 337, 446, 337]},
+            {"id": 22, "bounds": [454, 20, 454, 500]},
+        ],
     }
     stories = {k: [_headline(), _body(900)] for k in "abcm"}
 
@@ -453,6 +466,7 @@ def test_neighbour_widens_when_a_side_by_side_article_goes(tmp_path: Path) -> No
     frames = _frames(out)
     assert sorted(frames) == [1, 2, 4]
     assert (frames[2]["bounds"][1], frames[2]["bounds"][3]) == (20, 500)
+    assert sorted(line["id"] for line in out["frames"][0]["lines"]) == [21, 22]
     _assert_tidy(out, 61, 760)
 
 
@@ -810,3 +824,86 @@ def test_text_mentioning_an_issue_number_is_not_an_issue_line(tmp_path: Path) ->
 
     assert _texts(out["stories"]["x"]) == [text]
     assert "рядок із номером і датою випуску не знайдено" in out["log"]
+
+
+# --- Divider lines ---------------------------------------------------------
+
+
+def _gap_lines(out: dict[str, Any]) -> tuple[list[float], list[float]]:
+    """Middles of the gaps between full-width frames, and the lines' heights."""
+
+    frames = sorted((f["bounds"] for f in out["frames"][0]["text"] if f["id"] != 3), key=lambda b: b[0])
+    title = _frames(out)[3]["bounds"]
+    tops = [title[0] if b[0] > title[0] else b[0] for b in frames]
+    gaps = [(a[2] + top) / 2 for a, top in zip(frames, tops[1:], strict=False)]
+    return gaps, sorted(line["bounds"][0] for line in out["frames"][0]["lines"])
+
+
+def test_a_line_leaves_with_its_article_and_the_rest_stay_centred(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_three_rows(), 1500, 2500)
+
+    gaps, lines = _gap_lines(out)
+    assert len(lines) == 1
+    assert lines == pytest.approx(gaps)
+
+
+def test_a_line_comes_with_a_new_article(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_three_rows(), 1200, 900, 700, 1800)
+
+    gaps, lines = _gap_lines(out)
+    assert len(lines) == 3
+    assert lines == pytest.approx(gaps)
+
+
+def test_lines_follow_when_only_the_heights_change(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_three_rows(), 700, 2600, 1500)
+
+    gaps, lines = _gap_lines(out)
+    assert len(lines) == 2
+    assert lines == pytest.approx(gaps)
+    assert lines[0] < 250  # it was at 272
+
+
+def test_a_single_article_has_no_lines(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_three_rows(), 3500)
+
+    assert out["frames"][0]["lines"] == []
+
+
+def test_side_line_spans_its_row(tmp_path: Path) -> None:
+    page = {
+        "textFrames": [
+            {"id": 1, "story": "a", "bounds": [62, 20, 300, 250], "columns": 2},
+            {"id": 2, "story": "b", "bounds": [62, 270, 300, 500], "columns": 1},
+            _frame(4, "m", 316, 792, columns=3),
+        ],
+        "lines": [
+            {"id": 23, "bounds": [62, 260, 300, 260]},
+            {"id": 21, "bounds": [308, 20, 308, 500]},
+        ],
+    }
+    stories = {k: [_headline(), _body(900)] for k in "abm"}
+
+    out = _run_slots(tmp_path, page, stories, 1600, 1500, 1800)
+
+    lines = {line["id"]: line["bounds"] for line in out["frames"][0]["lines"]}
+    row = _frames(out)[1]["bounds"]
+    assert row[2] > 320
+    assert lines[23] == pytest.approx([row[0], 260, row[2], 260])
+    _assert_tidy(out)
+
+
+def test_line_in_an_unexpected_place_stops_the_page(tmp_path: Path) -> None:
+    page, stories = _three_rows()
+    page["lines"].append({"id": 24, "bounds": [600, 20, 600, 500]})
+
+    out = _run_slots(tmp_path, page, stories, 1500, 2500)
+
+    assert "сторонній об'єкт id 24" in out["log"]
+    assert _texts(out["stories"]["a"]) == _texts(stories["a"])
+
+
+def test_adding_an_article_to_a_page_without_lines_asks_for_one(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_one_article(1000), 700, 700)
+
+    assert "додайте розділову лінію" in out["log"]

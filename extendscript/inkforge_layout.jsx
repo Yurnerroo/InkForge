@@ -24,6 +24,7 @@
  *   9. Кількість місць під статті: зайві прибираються, бракуючі додаються,
  *      висота ділиться за обсягом тексту (matchSlotCount, shareHeight) -- для
  *      газет із flexible_article_slots у профілі, наразі MIF.
+ *      Розділові лінії рухаються, додаються й зникають разом зі статтями.
  *
  * Якщо будова сторінки незрозуміла або для якоїсь статті немає місця,
  * сторінка лишається без жодних змін.
@@ -1117,7 +1118,7 @@ function isPage1Column(page, headline, photo, body) {
     var area = [top[0], bottom[1], bottom[2], bottom[3]];
     var all = page.pageItems.everyItem().getElements();
     for (i = 0; i < all.length; i++) {
-        if (!own["i" + all[i].id] && !isHidden(all[i]) && boundsOverlap(itemBounds(all[i]), area)) {
+        if (!own["i" + all[i].id] && !isHidden(all[i]) && boundsOverlap(solidBounds(all[i]), area)) {
             return false;
         }
     }
@@ -1581,6 +1582,47 @@ function readSlot(cluster) {
 }
 
 /**
+ * Межі для перевірки перетину. Лінія у InDesign має нульову висоту або ширину
+ * (товщина штриха не рахується), тож "площа" її перетину завжди нуль.
+ */
+function solidBounds(item) {
+    var b = itemBounds(item);
+    var y = b[2] - b[0] <= LAYOUT_TOLERANCE ? LAYOUT_TOLERANCE : 0;
+    var x = b[3] - b[1] <= LAYOUT_TOLERANCE ? LAYOUT_TOLERANCE : 0;
+    return [b[0] - y, b[1] - x, b[2] + y, b[3] + x];
+}
+
+/**
+ * Якщо це розділова лінія на своєму місці -- запам'ятовує її в описі: row.line
+ * (під рядом) або row.sideLines[i] (між i-ю статтею ряду й наступною).
+ */
+function claimDivider(item, rows) {
+    var b = itemBounds(item);
+    if (isLocked(item)) {
+        return false;
+    }
+    for (var r = 0; r < rows.length; r++) {
+        var row = rows[r];
+        if (b[2] - b[0] <= LAYOUT_TOLERANCE) {
+            if (r + 1 < rows.length && !row.line && b[0] >= row.bottom - LAYOUT_TOLERANCE &&
+                b[2] <= rows[r + 1].top + LAYOUT_TOLERANCE) {
+                row.line = item;
+                return true;
+            }
+        } else if (b[3] - b[1] <= LAYOUT_TOLERANCE && b[0] >= row.top - 5 && b[2] <= row.bottom + 5) {
+            for (var s = 0; s + 1 < row.slots.length; s++) {
+                if (!row.sideLines[s] && b[1] >= row.slots[s].bounds[3] - LAYOUT_TOLERANCE &&
+                    b[3] <= row.slots[s + 1].bounds[1] + LAYOUT_TOLERANCE) {
+                    row.sideLines[s] = item;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/**
  * Будова сторінки: ряди місць згори вниз, у ряду -- зліва направо. Повертає
  * {rows, bounds, gap}, або рядок із причиною, якщо рухати щось на цій сторінці
  * небезпечно (там є щось, чого скрипт не розуміє).
@@ -1622,7 +1664,9 @@ function readPageLayout(page, clusters) {
             row.slots.push(slots[i]);
             row.bottom = Math.max(row.bottom, box[2]);
         } else {
-            rows.push({ slots: [slots[i]], top: box[0], bottom: box[2] });
+            rows.push({
+                slots: [slots[i]], top: box[0], bottom: box[2], line: null, sideLines: []
+            });
         }
         area = [
             Math.min(area[0], box[0]), Math.min(area[1], box[1]),
@@ -1640,16 +1684,15 @@ function readPageLayout(page, clusters) {
         }
     }
 
-    // Лінії, плашки, групи, фото без статті: якщо посунути статті, вони
-    // опиняться не там, тому таку сторінку не перебудовуємо.
+    // Розділові лінії між статтями рухаються разом із ними. Усе інше (плашки,
+    // групи, фото без статті) після зсуву опинилось би не там, тому сторінку
+    // з таким не перебудовуємо.
     var items = page.pageItems.everyItem().getElements();
     for (i = 0; i < items.length; i++) {
         if (known["i" + items[i].id] || isHidden(items[i])) {
             continue;
         }
-        var b = itemBounds(items[i]);
-        if (Math.min(b[2], area[2]) - Math.max(b[0], area[0]) > LAYOUT_TOLERANCE &&
-            xOverlap(b[1], b[3], area[1], area[3]) > LAYOUT_TOLERANCE) {
+        if (boundsOverlap(solidBounds(items[i]), area) && !claimDivider(items[i], rows)) {
             return "серед статей є сторонній об'єкт id " + items[i].id;
         }
     }
@@ -1657,6 +1700,7 @@ function readPageLayout(page, clusters) {
     return {
         rows: rows,
         bounds: area,
+        removedLines: [],
         gap: rows.length > 1 ? gaps / (rows.length - 1) : DEFAULT_ROW_GAP
     };
 }
@@ -1696,6 +1740,20 @@ function matchSlotCount(layout, articleCount) {
         var slots = rows[spot.row].slots;
         var gone = slots.splice(spot.index, 1)[0];
         removed.push(gone);
+        // Разом зі статтею зникає одна лінія: між нею і сусідкою в ряду або, якщо
+        // зник увесь ряд, -- під ним (над ним, якщо він останній).
+        var line = null;
+        if (slots.length > 0) {
+            line = rows[spot.row].sideLines.splice(Math.max(spot.index - 1, 0), 1)[0];
+        } else if (spot.row < rows.length - 1) {
+            line = rows[spot.row].line;
+        } else {
+            line = rows[spot.row - 1].line;
+            rows[spot.row - 1].line = null;
+        }
+        if (line) {
+            layout.removedLines.push(line);
+        }
         if (slots.length === 0) {
             rows.splice(spot.row, 1);
         } else if (spot.index > 0) {
@@ -1717,8 +1775,13 @@ function matchSlotCount(layout, articleCount) {
                     source.bounds[0], layout.bounds[1], source.bounds[2], layout.bounds[3]
                 ],
                 isCopy: true
-            }]
+            }],
+            line: rows[near.row].line,
+            sideLines: []
         });
+        // Під рядом-зразком з'явиться нова лінія; стара лишається над наступним.
+        rows[near.row].line = null;
+        rows[near.row].needsLine = true;
         count++;
     }
     return removed;
@@ -1772,10 +1835,26 @@ function createCopy(slot, withPhoto) {
 }
 
 /**
- * Втілює опис сторінки в документі: копії, видалення, нова ширина.
+ * Втілює опис сторінки в документі: копії, видалення, нова ширина, лінії.
  */
-function buildSlots(slots, removed, articles) {
+function buildSlots(layout, slots, removed, articles, pageNumber) {
     var i, p;
+    var sample = null;
+    for (i = 0; i < layout.rows.length; i++) {
+        sample = sample || layout.rows[i].line;
+    }
+    for (i = 0; i < layout.rows.length; i++) {
+        if (layout.rows[i].needsLine) {
+            if (sample) {
+                layout.rows[i].line = sample.duplicate();
+            } else {
+                noteAttention(pageNumber, "додайте розділову лінію між статтями: у шаблоні її не було.");
+            }
+        }
+    }
+    for (i = 0; i < layout.removedLines.length; i++) {
+        layout.removedLines[i].remove();
+    }
     // Спершу копії: зразком може бути й місце, яке ще не заповнено.
     for (i = 0; i < slots.length; i++) {
         if (slots[i].isCopy) {
@@ -1985,6 +2064,7 @@ function shareHeight(layout, pageNumber, narrowText, makeRoom) {
             moveSlotTo(slot, cursor);
             setHeight(bodyPiece(slot), bottom - itemBounds(bodyPiece(slot))[0]);
         }
+        placeDividers(rows[r], cursor, bottom, layout.gap);
         cursor = bottom + layout.gap;
     }
     if (total < available * MOSTLY_FULL) {
@@ -1992,6 +2072,22 @@ function shareHeight(layout, pageNumber, narrowText, makeRoom) {
             pageNumber, "тексту замало: він займає близько " + Math.round(100 * total / available) +
             "% сторінки, рядки можуть бути розтягнуті."
         );
+    }
+}
+
+/**
+ * Ставить лінії ряду на нові місця: під рядом -- посередині проміжку, між
+ * сусідніми статтями -- на всю нову висоту ряду.
+ */
+function placeDividers(row, top, bottom, gap) {
+    if (row.line) {
+        row.line.move(undefined, [0, bottom + gap / 2 - itemBounds(row.line)[0]]);
+    }
+    for (var i = 0; i < row.sideLines.length; i++) {
+        if (row.sideLines[i]) {
+            var b = itemBounds(row.sideLines[i]);
+            row.sideLines[i].geometricBounds = [top, b[1], bottom, b[3]];
+        }
     }
 }
 
@@ -2129,7 +2225,7 @@ function applyArticlesToPage(page, pagePlan, ctx) {
 
     // --- Від цього місця сторінка змінюється. ---
     if (layout) {
-        buildSlots(slots, removed, articles);
+        buildSlots(layout, slots, removed, articles, pagePlan.page);
         for (i = 0; i < slots.length; i++) {
             clusters[i] = slots[i].cluster;
         }

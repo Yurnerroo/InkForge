@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![InDesign](https://img.shields.io/badge/Adobe_InDesign-ExtendScript-FF3366)
-![Tests](https://img.shields.io/badge/tests-199_passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-206_passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **Перетворює папку з текстами й фото на готову до друку щотижневу газету, зверстану в Adobe InDesign, у кілька кліків.**
@@ -41,7 +41,7 @@ flowchart LR
 - **Рушій на конфігурації**: одна спільна кодова база, один YAML-профіль на газету, жодних значень конкретної газети в коді.
 - **Бекенд керує десктопною програмою**: FastAPI-сервіс керує InDesign через Windows COM.
 - **Налагодження реальної геометрії**: вміст поза сторінкою (монтажний стіл) псував групування фреймів; виправлено суворою перевіркою належності до сторінки.
-- **199 тестів**: скрипт верстки запускається на імітації InDesign (потрібен Node.js), а окремі тести такі, що перевіряють коректну відмову COM-кроків, коли InDesign недоступний. З’єднання підмінене, тож тести ніколи не запускають справжній InDesign.
+- **206 тестів**: скрипт верстки запускається на імітації InDesign (потрібен Node.js), а окремі тести такі, що перевіряють коректну відмову COM-кроків, коли InDesign недоступний. З’єднання підмінене, тож тести ніколи не запускають справжній InDesign.
 - **Невеликі PR**, документація оновлюється разом із кодом.
 
 ## Швидкий старт

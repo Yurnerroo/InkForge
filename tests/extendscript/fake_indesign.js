@@ -163,7 +163,9 @@ class PageItem {
   get geometricBounds() { return this.box.slice(); }
   set geometricBounds(b) {
     if (this.locked) throw new Error("The item is locked.");
-    if (!b.every(Number.isFinite) || b[2] <= b[0] || b[3] <= b[1]) throw new Error("Invalid bounds: " + b);
+    const flat = this instanceof Line;
+    if (!b.every(Number.isFinite) || b[2] < b[0] || b[3] < b[1] ||
+        (!flat && (b[2] === b[0] || b[3] === b[1]))) throw new Error("Invalid bounds: " + b);
     if (b[0] < -PASTEBOARD || b[2] > PAGE_HEIGHT + PASTEBOARD) throw new Error("Outside the pasteboard: " + b);
     this.box = [...b];
   }
@@ -207,6 +209,12 @@ class TextFrame extends PageItem {
   }
 }
 
+// As in InDesign, a straight line's bounds have zero height or width.
+class Line extends PageItem {
+  constructor(page, spec) { super(page, spec, page.lines); }
+  duplicate() { return new Line(this.page, { id: nextId++, bounds: this.box }); }
+}
+
 class Photo extends PageItem {
   constructor(page, spec) {
     super(page, spec, page.photos);
@@ -223,16 +231,17 @@ class Photo extends PageItem {
 }
 
 const pages = input.pages.map((p) => {
-  const page = { text: [], photos: [], others: [] };
+  const page = { text: [], photos: [], others: [], lines: [] };
   for (const f of p.textFrames || []) new TextFrame(page, f, stories[f.story]);
   for (const f of p.photos || []) new Photo(page, f);
+  for (const f of p.lines || []) new Line(page, f);
   for (const f of p.others || []) new PageItem(page, f, page.others);
   page.textFrames = collection(page.text);
   page.rectangles = collection(page.photos);
   page.polygons = collection([]);
   page.ovals = collection([]);
   page.pageItems = {
-    everyItem: () => ({ getElements: () => [...page.text, ...page.photos, ...page.others] }),
+    everyItem: () => ({ getElements: () => [...page.text, ...page.photos, ...page.others, ...page.lines] }),
   };
   return page;
 });
@@ -297,6 +306,7 @@ const frames = pages.map((page) => ({
     id: f.id, story: f.parentStory.id, bounds: f.box, overflows: f.overflows,
     columns: f.textFramePreferences.textColumnCount,
   })),
+  lines: page.lines.map((f) => ({ id: f.id, bounds: f.box })),
   photos: page.photos.map((f) => ({
     id: f.id, bounds: f.box, link: links[f.id], wrap: f.textWrapPreferences.textWrapMode,
     fitted: !!f.fitted && [2, 3].every((i) => (
