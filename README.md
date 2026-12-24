@@ -41,7 +41,7 @@ flowchart LR
 - **Config-driven engine**: one shared codebase, one YAML profile per newspaper, no newspaper-specific values hardcoded.
 - **Backend driving a desktop app**: a FastAPI service orchestrates InDesign via Windows COM automation.
 - **Real geometry debugging**: found that off-page "pasteboard" content was corrupting frame clustering, and fixed it with a strict page-membership check.
-- **147 tests**, including ones asserting the COM steps fail gracefully when InDesign isn't installed instead of mocking it away.
+- **147 tests**, including ones asserting the COM steps fail gracefully when InDesign is unavailable. The connection is faked, so the suite never launches a real InDesign.
 - **Shipped in small PRs**, with docs updated alongside the code.
 
 ## Quick start
