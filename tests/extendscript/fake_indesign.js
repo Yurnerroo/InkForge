@@ -1,11 +1,13 @@
 // Runs extendscript/inkforge_layout.jsx under Node against a minimal in-memory
 // InDesign document. Usage: node fake_indesign.js <script.jsx> <doc.json> <plan.json>
-// Prints {log, stories, links} as JSON.
+// Prints {log, stories, links, frames} as JSON.
 //
 // It models the parts of the scripting DOM the script touches, including the
 // behaviour behind the September 2026 failures: assigning story.contents keeps
-// the OLD formatting at the OLD character positions. It is not a layout engine;
-// "overflows" is an estimate based on each frame's "capacity".
+// the OLD formatting at the OLD character positions, photos pushing text away in
+// any frame they overlap, and geometry having to stay on the pasteboard. It is
+// not a layout engine: "overflows" compares the area the characters need (see
+// "charWidth", in ems) with the frame's area not covered by photos.
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -119,36 +121,104 @@ function textRange(story, from, to) {
   });
 }
 
-const usage = (story) => story.chars.reduce((sum, x) => {
-  const size = resolved(x, "pointSize");
-  return sum + size * resolved(x, "leading") * (resolved(x, "horizontalScale") / 100);
-}, 0);
+const charWidth = input.charWidth === undefined ? 0.42 : input.charWidth;
+const textArea = (story) => story.chars.reduce((sum, x) => (
+  sum + charWidth * resolved(x, "pointSize") * resolved(x, "leading") * (resolved(x, "horizontalScale") / 100)
+), 0);
 
 const stories = {};
 for (const [id, paragraphs] of Object.entries(input.stories)) stories[id] = new Story(id, paragraphs);
 
+const PAGE_HEIGHT = 822;
+const PASTEBOARD = 72;
 const links = {};
-const pages = input.pages.map((p) => ({
-  textFrames: collection((p.textFrames || []).map((f) => {
-    const story = stories[f.story];
-    const capacity = f.capacity === undefined ? Infinity : f.capacity * usage(story);
-    return {
-      id: f.id, geometricBounds: f.bounds, parentStory: story,
-      get contents() { return story.contents; },
-      get paragraphs() { return story.paragraphs; },
-      get overflows() { return usage(story) > capacity; },
-    };
-  })),
-  rectangles: collection((p.photos || []).map((f) => {
-    links[f.id] = f.link;
-    return {
-      id: f.id, geometricBounds: f.bounds,
-      allGraphics: [{ itemLink: { relink: (file) => { links[f.id] = file.fsName; } } }],
-    };
-  })),
-  polygons: collection([]),
-  ovals: collection([]),
-}));
+let nextId = 900000;
+
+const overlap = (a, b) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) *
+  Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+
+class PageItem {
+  constructor(page, spec, list) {
+    this.id = spec.id;
+    this.page = page;
+    this.list = list;
+    this.locked = !!spec.locked;
+    this.visible = spec.visible !== false;
+    this.itemLayer = { locked: false, visible: true };
+    this.geometricBounds = spec.bounds;
+    list.push(this);
+  }
+  get geometricBounds() { return this.box.slice(); }
+  set geometricBounds(b) {
+    if (this.locked) throw new Error("The item is locked.");
+    if (!b.every(Number.isFinite) || b[2] <= b[0] || b[3] <= b[1]) throw new Error("Invalid bounds: " + b);
+    if (b[0] < -PASTEBOARD || b[2] > PAGE_HEIGHT + PASTEBOARD) throw new Error("Outside the pasteboard: " + b);
+    this.box = [...b];
+  }
+  move(to, by) {
+    if (to !== undefined) throw new Error("Only relative moves are modelled");
+    const [t, l, b, r] = this.box;
+    this.geometricBounds = [t + by[1], l + by[0], b + by[1], r + by[0]];
+  }
+  remove() { this.list.splice(this.list.indexOf(this), 1); }
+}
+
+class TextFrame extends PageItem {
+  constructor(page, spec, story) {
+    super(page, spec, page.text);
+    this.parentStory = story;
+    this.textFramePreferences = { textColumnCount: spec.columns || 1 };
+    this.nextTextFrame = spec.threaded ? {} : null;
+    this.previousTextFrame = null;
+  }
+  get contents() { return this.parentStory.contents; }
+  get paragraphs() { return this.parentStory.paragraphs; }
+  get overflows() {
+    const covered = this.page.photos.reduce((sum, p) => (
+      sum + (p.textWrapPreferences.textWrapMode === "None" ? 0 : overlap(this.box, p.box))
+    ), 0);
+    return textArea(this.parentStory) > overlap(this.box, this.box) - covered;
+  }
+  duplicate() {
+    const id = nextId++;
+    const story = new Story("copy" + id, []);
+    story.chars = this.parentStory.chars.map((x) => ({ ...x, over: { ...x.over } }));
+    const paras = new Map();
+    for (const x of story.chars) {
+      if (!paras.has(x.para)) paras.set(x.para, { style: x.para.style, overrides: { ...x.para.overrides } });
+      x.para = paras.get(x.para);
+    }
+    stories[story.id] = story;
+    return new TextFrame(
+      this.page, { id, bounds: this.box, columns: this.textFramePreferences.textColumnCount }, story,
+    );
+  }
+}
+
+class Photo extends PageItem {
+  constructor(page, spec) {
+    super(page, spec, page.photos);
+    links[this.id] = spec.link;
+    this.textWrapPreferences = { textWrapMode: "BoundingBox", textWrapOffset: [0, 0, 0, 0] };
+    this.allGraphics = [{ itemLink: { relink: (file) => { links[this.id] = file.fsName; } } }];
+  }
+  duplicate() { return new Photo(this.page, { id: nextId++, bounds: this.box, link: links[this.id] }); }
+}
+
+const pages = input.pages.map((p) => {
+  const page = { text: [], photos: [], others: [] };
+  for (const f of p.textFrames || []) new TextFrame(page, f, stories[f.story]);
+  for (const f of p.photos || []) new Photo(page, f);
+  for (const f of p.others || []) new PageItem(page, f, page.others);
+  page.textFrames = collection(page.text);
+  page.rectangles = collection(page.photos);
+  page.polygons = collection([]);
+  page.ovals = collection([]);
+  page.pageItems = {
+    everyItem: () => ({ getElements: () => [...page.text, ...page.photos, ...page.others] }),
+  };
+  return page;
+});
 
 const doc = {
   pages: collection(pages),
@@ -165,13 +235,17 @@ class FakeFile {
 }
 
 const args = { docPath: "issue.indd", planPath, issueDate: "2026-10-01", issueNumber: "10" };
+const scriptPreferences = { measurementUnit: "document" };
 const context = vm.createContext({
   $: { writeln() {} },
   File: FakeFile,
   FontStatus: { INSTALLED: "INSTALLED" },
   Capitalization: { ALL_CAPS: "AllCaps" },
+  TextWrapModes: { NONE: "None" },
+  MeasurementUnits: { POINTS: "points" },
   confirm: () => true,
   app: {
+    scriptPreferences,
     fonts: { itemByName: (name) => ({ name, isValid: true, status: "INSTALLED" }) },
     scriptArgs: { isDefined: (k) => k in args, get: (k) => args[k] },
     open: () => doc,
@@ -196,4 +270,14 @@ for (const [id, story] of Object.entries(stories)) {
     }).filter((r) => r.text),
   }));
 }
-process.stdout.write(JSON.stringify({ log, stories: dump, links }));
+if (scriptPreferences.measurementUnit !== "document") throw new Error("measurementUnit was not restored");
+const frames = pages.map((page) => ({
+  text: page.text.map((f) => ({
+    id: f.id, story: f.parentStory.id, bounds: f.box, overflows: f.overflows,
+    columns: f.textFramePreferences.textColumnCount,
+  })),
+  photos: page.photos.map((f) => ({
+    id: f.id, bounds: f.box, link: links[f.id], wrap: f.textWrapPreferences.textWrapMode,
+  })),
+}));
+process.stdout.write(JSON.stringify({ log, stories: dump, links, frames }));

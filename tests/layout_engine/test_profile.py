@@ -219,6 +219,18 @@ def test_only_mif_profile_sets_inline_headline_size() -> None:
     assert sizes == {"mif": 12, "ty_i_ya": None, "dyhovnist": None}
 
 
+def test_only_mif_profile_lets_the_script_change_article_slots() -> None:
+    profiles_dir = Path(__file__).resolve().parents[2] / "profiles"
+
+    flexible = [
+        name
+        for name in ("mif", "ty_i_ya", "dyhovnist")
+        if load_profile_by_id(name, profiles_dir).flexible_article_slots
+    ]
+
+    assert flexible == ["mif"]
+
+
 def test_mif_profile_carries_confirmed_page1_layout() -> None:
     """MIF is the only newspaper with a confirmed page1_layout so far (see
     profiles/mif.yaml notes on Rule A/B)."""

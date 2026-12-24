@@ -26,6 +26,7 @@ STYLES = {
     "Zag_small": {"pointSize": 18, "horizontalScale": 70},
     "Vriz": {"pointSize": 10, "fontStyle": "Bold Italic"},
     "Text": {"pointSize": 8.5},
+    "Imprint": {"pointSize": 7},
     "Pidzag": {"pointSize": 18, "fontStyle": "Narrow", "capitalization": "AllCaps"},
 }
 ROLES = {
@@ -276,9 +277,9 @@ def test_long_text_narrows_the_body_but_never_the_headline(tmp_path: Path) -> No
 
     out = _run(
         tmp_path,
-        {"textFrames": [_frame(1, "s", 60, capacity=1)]},
+        {"textFrames": [_frame(1, "s", 60, 160)]},
         {"s": [_headline(), wide_body]},
-        [_article(body="Дуже довгий текст. " * 40, subheading_indices=[])],
+        [_article(body="Дуже довгий текст. " * 80, subheading_indices=[])],
     )
 
     title, _lead, body = out["stories"]["s"]
@@ -339,3 +340,242 @@ def test_mif_page_1_keeps_the_leads(tmp_path: Path) -> None:
     assert all("fillColor" not in run for para in storm[1:] for run in para["runs"])
     assert out["links"] == {str(0x13): "new.jpg"}
     assert "статтю 'Народні прикмети жовтня' треба поставити вручну" in out["log"]
+
+
+# --- Matching the number of article slots -----------------------------------
+
+
+def _body(length: int) -> dict[str, Any]:
+    return _para("Text", ("Слово за словом. " * 400)[:length], **BODY)
+
+
+def _three_rows() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Like MIF_9 page 7: two one-frame articles, then a two-frame main one."""
+
+    page = {
+        "textFrames": [
+            _frame(1, "a", 62, 264, columns=3),
+            _frame(2, "b", 281, 427, columns=2),
+            _frame(3, "h", 445, 465),
+            _frame(4, "m", 474, 792, columns=3),
+        ],
+        "photos": [{"id": 9, "bounds": [500, 174, 640, 348], "link": "old.jpg"}],
+    }
+    stories = {
+        "a": [_headline("Text", pointSize=20), _body(1500)],
+        "b": [_headline("Zag_small"), _body(1200)],
+        "h": [_headline()],
+        "m": [OLD_LEAD, _body(2500)],
+    }
+    return page, stories
+
+
+def _run_slots(
+    tmp_path: Path, page: dict[str, Any], stories: dict[str, Any], *lengths: int, **plan: Any
+) -> dict[str, Any]:
+    articles = [
+        _article(f"n{i}", i, title=f"Нова {i}", body=_body(size)["runs"][0]["text"],
+                 subheading_indices=[], image_path=f"n{i}.jpg")
+        for i, size in enumerate(lengths, 1)
+    ]
+    return _run(tmp_path, page, stories, articles, **{"flexible_article_slots": True, **plan})
+
+
+def _frames(out: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {f["id"]: f for f in out["frames"][0]["text"]}
+
+
+def _assert_tidy(out: dict[str, Any], top: int = 62, bottom: int = 792) -> None:
+    """Text fits, frames fill the same area, nothing overlaps, wrap is back on."""
+
+    frames = sorted(out["frames"][0]["text"], key=lambda f: f["bounds"])
+    assert not any(f["overflows"] for f in frames)
+    assert frames[0]["bounds"][0] == pytest.approx(top)
+    assert max(f["bounds"][2] for f in frames) == pytest.approx(bottom)
+    for i, a in enumerate(frames):
+        for b in frames[i + 1 :]:
+            (t1, l1, b1, r1), (t2, l2, b2, r2) = a["bounds"], b["bounds"]
+            assert min(b1, b2) <= max(t1, t2) or min(r1, r2) <= max(l1, l2)
+    assert all(p["wrap"] == "BoundingBox" for p in out["frames"][0]["photos"])
+
+
+def test_smallest_slot_is_removed_when_there_are_fewer_articles(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_three_rows(), 1500, 2500)
+
+    assert sorted(_frames(out)) == [1, 3, 4]
+    assert _texts(out["stories"]["a"])[0] == "Нова 1"
+    assert _texts(out["stories"]["h"]) == ["Нова 2"]
+    _assert_tidy(out)
+    assert "прибрано місць під статті: 1" in out["log"]
+
+
+def test_photo_moves_together_with_its_article(tmp_path: Path) -> None:
+    out = _run_slots(tmp_path, *_three_rows(), 1500, 2500)
+
+    (photo,) = out["frames"][0]["photos"]
+    top, _left, bottom, _right = photo["bounds"]
+    assert top - _frames(out)[4]["bounds"][0] == pytest.approx(26)
+    assert bottom - top == pytest.approx(140)
+    assert photo["link"] == "n2.jpg"
+
+
+def test_removed_article_takes_its_photo_along(tmp_path: Path) -> None:
+    page, stories = _three_rows()
+    page["photos"].append({"id": 8, "bounds": [300, 350, 400, 500], "link": "gone.jpg"})
+
+    out = _run_slots(tmp_path, page, stories, 1500, 2500)
+
+    assert [p["id"] for p in out["frames"][0]["photos"]] == [9]
+
+
+def test_neighbour_widens_when_a_side_by_side_article_goes(tmp_path: Path) -> None:
+    """MIF_9 -> MIF_10, page 2."""
+
+    page = {
+        "textFrames": [
+            _frame(1, "a", 61, 245, columns=3),
+            {"id": 2, "story": "b", "bounds": [262, 20, 446, 330], "columns": 2},
+            {"id": 3, "story": "c", "bounds": [262, 345, 446, 500], "columns": 1},
+            _frame(4, "m", 461, 760, columns=3),
+        ]
+    }
+    stories = {k: [_headline(), _body(900)] for k in "abcm"}
+
+    out = _run_slots(tmp_path, page, stories, 1200, 900, 2000)
+
+    frames = _frames(out)
+    assert sorted(frames) == [1, 2, 4]
+    assert (frames[2]["bounds"][1], frames[2]["bounds"][3]) == (20, 500)
+    _assert_tidy(out, 61, 760)
+
+
+def test_slot_is_added_next_to_the_smallest_one(tmp_path: Path) -> None:
+    page, stories = _three_rows()
+
+    out = _run_slots(tmp_path, page, stories, 1200, 900, 700, 1800)
+
+    frames = _frames(out)
+    (new_id,) = set(frames) - {1, 2, 3, 4}
+    assert frames[2]["bounds"][0] < frames[new_id]["bounds"][0] < frames[3]["bounds"][0]
+    new_story = out["stories"][frames[new_id]["story"]]
+    assert _texts(new_story)[0] == "Нова 3"
+    assert new_story[0]["style"] == "Zag_small"
+    assert _texts(out["stories"]["b"])[0] == "Нова 2"
+    _assert_tidy(out)
+    assert "додано місце під статтю 'n3'" in out["log"]
+
+
+def test_neighbouring_articles_get_different_column_counts(tmp_path: Path) -> None:
+    removed = _frames(_run_slots(tmp_path, *_three_rows(), 1500, 2500))
+    added = _frames(_run_slots(tmp_path, *_three_rows(), 1200, 900, 700, 1800))
+
+    assert [removed[i]["columns"] for i in (1, 4)] == [2, 3]
+    in_order = sorted((f for f in added.values() if f["id"] != 3), key=lambda f: f["bounds"])
+    columns = [f["columns"] for f in in_order]
+    assert all(a != b for a, b in zip(columns, columns[1:], strict=False))
+
+
+def test_height_follows_text_length_even_when_the_count_matches(tmp_path: Path) -> None:
+    page = {"textFrames": [_frame(1, "a", 62, 300, columns=4), _frame(2, "b", 316, 792, columns=3)]}
+    stories = {"a": [_headline(), _body(1500)], "b": [_headline(), _body(3000)]}
+
+    frames = _frames(out := _run_slots(tmp_path, page, stories, 3000, 1500))
+
+    heights = {i: f["bounds"][2] - f["bounds"][0] for i, f in frames.items()}
+    assert heights[1] > 1.5 * heights[2]
+    assert frames[2]["bounds"][0] - frames[1]["bounds"][2] == pytest.approx(16)
+    _assert_tidy(out)
+
+
+def test_headline_frame_grows_for_a_longer_title(tmp_path: Path) -> None:
+    page, stories = _three_rows()
+    long_title = _article("n2", 2, title="Дуже довгий заголовок " * 5, subheading_indices=[])
+
+    out = _run(
+        tmp_path, page, stories, [_article("n1", 1), long_title], flexible_article_slots=True
+    )
+
+    top, _l, bottom, _r = _frames(out)[3]["bounds"]
+    assert bottom - top > 25
+    assert _frames(out)[4]["bounds"][0] - bottom == pytest.approx(9)
+    _assert_tidy(out)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda p: p.update(others=[{"id": 77, "bounds": [270, 20, 272, 500]}]), "id 77"),
+        (lambda p: p["textFrames"][1].update(threaded=True), "зв'язані текстові фрейми"),
+        (lambda p: p["textFrames"][1].update(bounds=[200, 20, 427, 500]), "не рядами"),
+    ],
+    ids=["divider-line", "threaded", "overlapping"],
+)
+def test_page_it_does_not_understand_is_left_alone(
+    tmp_path: Path, change: Any, reason: str
+) -> None:
+    page, stories = _three_rows()
+    change(page)
+
+    out = _run_slots(tmp_path, page, stories, 1500, 2500)
+
+    assert [f["bounds"] for f in out["frames"][0]["text"]] == [
+        f["bounds"] for f in page["textFrames"]
+    ]
+    assert _texts(out["stories"]["a"]) == _texts(stories["a"])
+    assert reason in out["log"]
+
+
+def test_slots_stay_put_unless_the_profile_allows_it(tmp_path: Path) -> None:
+    page, stories = _three_rows()
+
+    out = _run_slots(tmp_path, page, stories, 1500, 2500, flexible_article_slots=False)
+
+    assert sorted(_frames(out)) == [1, 2, 3, 4]
+    assert _texts(out["stories"]["a"]) == _texts(stories["a"])
+
+
+def test_another_articles_photo_does_not_distort_the_shares(tmp_path: Path) -> None:
+    page = {
+        "textFrames": [_frame(1, "a", 62, 420, columns=2), _frame(2, "b", 436, 792, columns=3)],
+        "photos": [{"id": 9, "bounds": [90, 20, 290, 500], "link": "old.jpg"}],
+    }
+    stories = {"a": [_headline(), _body(2000)], "b": [_headline(), _body(2000)]}
+
+    frames = _frames(_run_slots(tmp_path, page, stories, 2200, 2200))
+
+    # Same text in both, but the first also holds a full-width 200 pt photo. If
+    # that photo pushed the second text too, they would come out almost equal.
+    heights = {i: f["bounds"][2] - f["bounds"][0] for i, f in frames.items()}
+    assert heights[1] - heights[2] > 150
+
+
+def test_narrowed_text_makes_room_for_the_other_article(tmp_path: Path) -> None:
+    """MIF_10, page 3: one article already at 97%, the other still at 100%."""
+
+    page = {"textFrames": [_frame(1, "a", 62, 400), _frame(2, "b", 416, 792)]}
+    stories = {
+        "a": [_headline(), _para("Text", "Старе тіло.", **{**BODY, "horizontalScale": 97})],
+        "b": [_headline(), _para("Text", "Старе тіло.", **{**BODY, "horizontalScale": 100})],
+    }
+
+    out = _run_slots(tmp_path, page, stories, 3185, 3185)
+
+    _assert_tidy(out)
+    assert out["stories"]["b"][-1]["runs"][0]["horizontalScale"] == 97
+
+
+def test_footer_below_the_articles_is_ignored(tmp_path: Path) -> None:
+    """MIF page 2 has the imprint line under the last article."""
+
+    page, stories = _three_rows()
+    page["textFrames"].append(_frame(5, "imprint", 800, 815))
+    stories["imprint"] = [_para("Imprint", "Газета, наклад")]
+
+    out = _run_slots(
+        tmp_path, page, stories, 1500, 2500,
+        paragraph_style_roles={**ROLES, "static_boilerplate": "Imprint"},
+    )
+
+    assert sorted(_frames(out)) == [1, 3, 4, 5]
+    assert _frames(out)[5]["bounds"] == [800, 20, 815, 500]
+    assert _texts(out["stories"]["imprint"]) == ["Газета, наклад"]

@@ -10,7 +10,7 @@
  *   3. Групування фреймів сторінки навколо заголовків (findArticleClusters).
  *      Стаття може лежати цілою в одному фреймі або бути розділена на фрейм
  *      заголовка і фрейм(и) ліда/тіла -- підтримуються обидва варіанти.
- *   4. Вставка статті повністю (fillFrame): старе форматування скидається,
+ *   4. Вставка статті повністю (insertParts): старе форматування скидається,
  *      кожна частина отримує оформлення такої самої частини шаблону.
  *   5. Заміна фото; якщо фото не надали -- попередження.
  *   6. Підтискання Horizontal Scale тексту (не заголовка) до 97%
@@ -19,11 +19,14 @@
  *      (applyHeadlineFontAlternation, наразі "Ти і Я").
  *   8. Сторінка 1 МІФ за фіксованими фреймами (applyMifPage1Special).
  *
- * Якщо кількість місць у шаблоні не збігається з кількістю статей, або для
- * якоїсь статті немає місця, сторінка лишається без жодних змін.
+ *   9. Кількість місць під статті: зайві прибираються, бракуючі додаються,
+ *      висота ділиться за обсягом тексту (matchSlotCount, shareHeight) -- для
+ *      газет із flexible_article_slots у профілі, наразі MIF.
+ *
+ * Якщо будова сторінки незрозуміла або для якоїсь статті немає місця,
+ * сторінка лишається без жодних змін.
  *
  * ЩЕ НЕ РЕАЛІЗОВАНО (навмисно, не забуто):
- *   - Додавання/видалення фреймів під іншу кількість статей.
  *   - Tracking і зменшення/прибирання фото, коли тексту забагато.
  *   - Виділення слів усередині абзацу (напр. рожеві дати в прогнозі
  *     магнітних бур): абзац отримує одне оформлення.
@@ -725,12 +728,12 @@ function profileFormat(role, ctx) {
 
 /**
  * Замінює весь вміст фрейму абзацами "parts" ([{role, text}]) і оформлює
- * кожен за його роллю. Повертає true, якщо текст поміщається.
+ * кожен за його роллю.
  *
  * Лід без зразка у фреймі оформлюється як тіло: у таких фреймах (короткі
  * статті MIF) верстальниця й сама не виділяє лід.
  */
-function fillFrame(item, parts, ctx) {
+function insertParts(item, parts, ctx) {
     var samples = sampleFormats(item, ctx);
     var body = samples.body || profileFormat("body", ctx) || samples.first;
     var formats = {
@@ -752,7 +755,6 @@ function fillFrame(item, parts, ctx) {
             applyFormat(story.paragraphs.item(p), formats[parts[p].role], ctx);
         }
     }
-    return fitFrameText(item, parts, ctx);
 }
 
 /**
@@ -762,19 +764,26 @@ function fillFrame(item, parts, ctx) {
  * 97-102% лише розтягнули б його. Повертає true, якщо текст поміщається.
  */
 function fitFrameText(item, parts, ctx) {
-    var paragraphs = item.parentStory.paragraphs;
     for (var scale = ctx.maxScale - 1; item.overflows && scale >= ctx.minScale; scale--) {
-        for (var i = 0; i < parts.length; i++) {
-            if (parts[i].role !== "headline" && paragraphs.item(i).horizontalScale > scale) {
-                paragraphs.item(i).horizontalScale = scale;
-            }
-        }
+        narrowText(item, parts, scale);
     }
     return !item.overflows;
 }
 
 /**
- * Лід, тіло й підзаголовки статті як список абзаців для fillFrame.
+ * Звужує до scale все, що ширше, крім заголовка.
+ */
+function narrowText(item, parts, scale) {
+    var paragraphs = item.parentStory.paragraphs;
+    for (var i = 0; i < parts.length; i++) {
+        if (parts[i].role !== "headline" && paragraphs.item(i).horizontalScale > scale) {
+            paragraphs.item(i).horizontalScale = scale;
+        }
+    }
+}
+
+/**
+ * Лід, тіло й підзаголовки статті як список абзаців для insertParts.
  */
 function bodyParts(article, includeLead) {
     var parts = [];
@@ -915,7 +924,7 @@ function findArticleByRole(articles, role) {
 
 /**
  * Переприв'язує фото у фреймі на файл статті. Якщо статті фото не надали,
- * старе фото лишається на місці (прибирання фреймів ще не автоматизоване),
+ * старе фото лишається на місці (фотофрейми самі не прибираються),
  * тож про це обов'язково попереджаємо.
  */
 function replacePhoto(frameItem, article, pageNumber) {
@@ -956,7 +965,8 @@ function fillPage1Frame(page, hexId, parts, label, pageNumber, ctx) {
     if (!frame) {
         return;
     }
-    if (!fillFrame(frame, parts, ctx)) {
+    insertParts(frame, parts, ctx);
+    if (!fitFrameText(frame, parts, ctx)) {
         noteAttention(pageNumber, label + " -- текст не поміщається у фрейм.");
     }
 }
@@ -1047,15 +1057,547 @@ function planArticleFill(cluster, article, ctx) {
     return null;
 }
 
+// ---------------------------------------------------------------------------
+// Місця під статті: додавання, видалення, перерозподіл висоти.
+//
+// Правила зняті з того, як верстальниця сама змінювала MIF між випусками 7-10
+// (docs/architecture.md, "Місця під статті"): зайвою стає найменша стаття;
+// сусідка в тому ж ряду розширюється на її місце, а якщо ряд зник -- решта
+// рядів ділять його висоту; нова стаття з'являється поруч із найменшою.
+// Вмикається для газети полем профілю flexible_article_slots.
+// ---------------------------------------------------------------------------
+
+var DEFAULT_ROW_GAP = 16; // pt; якщо на сторінці був лише один ряд статей
+var LAYOUT_TOLERANCE = 1; // pt
+var MIN_COLUMNS = 2;
+var MAX_COLUMNS = 4;
+var MOSTLY_FULL = 0.85; // менше заповнення -- просимо глянути на сторінку
+
+function isLocked(item) {
+    return item.locked === true || (!!item.itemLayer && item.itemLayer.locked === true);
+}
+
+function isHidden(item) {
+    return item.visible === false || (!!item.itemLayer && item.itemLayer.visible === false);
+}
+
 /**
- * Розкладає статті на сторінку, якщо кожній статті відповідає рівно одне
- * місце в шаблоні. Інакше сторінка лишається без ЖОДНИХ змін: усе
- * перевіряємо до першої заміни, щоб не лишити сторінку заповненою наполовину.
+ * Описує кластер як "місце під статтю": pieces -- текстові фрейми згори вниз
+ * (останній -- з тілом, саме він змінює висоту), photos, і спільні межі.
+ * Повертає рядок із причиною, якщо будова незрозуміла.
+ */
+function readSlot(cluster) {
+    var pieces = [cluster.headline.item];
+    var photos = [];
+    var counts = { lead_intro: 0, body: 0 };
+    var i;
+    for (i = 0; i < cluster.members.length; i++) {
+        var member = cluster.members[i];
+        if (member.kind === "photo") {
+            photos.push(member.item);
+        } else if (counts[member.role] === undefined) {
+            // Рубрика, вихідні дані тощо: не частина статті. Якщо такий фрейм
+            // стоїть серед статей, його помітить readPageLayout().
+            continue;
+        } else if (counts[member.role] === 0) {
+            counts[member.role] = 1;
+            pieces.push(member.item);
+        } else {
+            return "зайвий текстовий фрейм id " + member.item.id;
+        }
+    }
+    pieces.sort(function (a, b) {
+        return itemBounds(a)[0] - itemBounds(b)[0];
+    });
+    if (pieces[0] !== cluster.headline.item) {
+        return "текст вище за свій заголовок, фрейм id " + pieces[0].id;
+    }
+
+    var bounds = itemBounds(pieces[0]).slice(0);
+    for (i = 0; i < pieces.length; i++) {
+        var b = itemBounds(pieces[i]);
+        if (pieces[i].nextTextFrame || pieces[i].previousTextFrame) {
+            return "зв'язані текстові фрейми, id " + pieces[i].id;
+        }
+        if (i > 0 && b[0] < itemBounds(pieces[i - 1])[2] - LAYOUT_TOLERANCE) {
+            return "фрейми однієї статті перекриваються, id " + pieces[i].id;
+        }
+        bounds = [
+            Math.min(bounds[0], b[0]), Math.min(bounds[1], b[1]),
+            Math.max(bounds[2], b[2]), Math.max(bounds[3], b[3])
+        ];
+    }
+    var all = pieces.concat(photos);
+    for (i = 0; i < all.length; i++) {
+        if (isLocked(all[i])) {
+            return "заблокований об'єкт id " + all[i].id;
+        }
+    }
+    return { cluster: cluster, pieces: pieces, photos: photos, bounds: bounds, isCopy: false };
+}
+
+/**
+ * Будова сторінки: ряди місць згори вниз, у ряду -- зліва направо. Повертає
+ * {rows, bounds, gap}, або рядок із причиною, якщо рухати щось на цій сторінці
+ * небезпечно (там є щось, чого скрипт не розуміє).
+ */
+function readPageLayout(page, clusters) {
+    var slots = [];
+    var known = {};
+    var i;
+    for (i = 0; i < clusters.length; i++) {
+        var slot = readSlot(clusters[i]);
+        if (typeof slot === "string") {
+            return slot;
+        }
+        var own = slot.pieces.concat(slot.photos);
+        for (var o = 0; o < own.length; o++) {
+            known["i" + own[o].id] = true;
+        }
+        slots.push(slot);
+    }
+    if (slots.length === 0) {
+        return "жодної статті не розпізнано";
+    }
+    slots.sort(function (a, b) {
+        return a.bounds[0] - b.bounds[0];
+    });
+
+    var rows = [];
+    var area = slots[0].bounds.slice(0);
+    for (i = 0; i < slots.length; i++) {
+        var box = slots[i].bounds;
+        var row = rows.length > 0 ? rows[rows.length - 1] : null;
+        if (row && box[0] < row.bottom - LAYOUT_TOLERANCE) {
+            for (var s = 0; s < row.slots.length; s++) {
+                var other = row.slots[s].bounds;
+                if (xOverlap(box[1], box[3], other[1], other[3]) > LAYOUT_TOLERANCE) {
+                    return "статті стоять не рядами";
+                }
+            }
+            row.slots.push(slots[i]);
+            row.bottom = Math.max(row.bottom, box[2]);
+        } else {
+            rows.push({ slots: [slots[i]], top: box[0], bottom: box[2] });
+        }
+        area = [
+            Math.min(area[0], box[0]), Math.min(area[1], box[1]),
+            Math.max(area[2], box[2]), Math.max(area[3], box[3])
+        ];
+    }
+
+    var gaps = 0;
+    for (i = 0; i < rows.length; i++) {
+        rows[i].slots.sort(function (a, b) {
+            return a.bounds[1] - b.bounds[1];
+        });
+        if (i > 0) {
+            gaps += rows[i].top - rows[i - 1].bottom;
+        }
+    }
+
+    // Лінії, плашки, групи, фото без статті: якщо посунути статті, вони
+    // опиняться не там, тому таку сторінку не перебудовуємо.
+    var items = page.pageItems.everyItem().getElements();
+    for (i = 0; i < items.length; i++) {
+        if (known["i" + items[i].id] || isHidden(items[i])) {
+            continue;
+        }
+        var b = itemBounds(items[i]);
+        if (Math.min(b[2], area[2]) - Math.max(b[0], area[0]) > LAYOUT_TOLERANCE &&
+            xOverlap(b[1], b[3], area[1], area[3]) > LAYOUT_TOLERANCE) {
+            return "серед статей є сторонній об'єкт id " + items[i].id;
+        }
+    }
+
+    return {
+        rows: rows,
+        bounds: area,
+        gap: rows.length > 1 ? gaps / (rows.length - 1) : DEFAULT_ROW_GAP
+    };
+}
+
+function slotArea(slot) {
+    return (slot.bounds[2] - slot.bounds[0]) * (slot.bounds[3] - slot.bounds[1]);
+}
+
+/**
+ * Найменше місце на сторінці: {row, index} -- або null.
+ */
+function smallestSlot(rows) {
+    var best = null;
+    for (var r = 0; r < rows.length; r++) {
+        for (var s = 0; s < rows[r].slots.length; s++) {
+            if (best === null || slotArea(rows[r].slots[s]) < slotArea(rows[best.row].slots[best.index])) {
+                best = { row: r, index: s };
+            }
+        }
+    }
+    return best;
+}
+
+/**
+ * Підганяє кількість місць під кількість статей -- лише в описі сторінки, у
+ * документі ще нічого не змінюється. Повертає список прибраних місць.
+ */
+function matchSlotCount(layout, articleCount) {
+    var rows = layout.rows;
+    var count = 0;
+    var removed = [];
+    for (var r = 0; r < rows.length; r++) {
+        count += rows[r].slots.length;
+    }
+    while (count > articleCount) {
+        var spot = smallestSlot(rows);
+        var slots = rows[spot.row].slots;
+        var gone = slots.splice(spot.index, 1)[0];
+        removed.push(gone);
+        if (slots.length === 0) {
+            rows.splice(spot.row, 1);
+        } else if (spot.index > 0) {
+            slots[spot.index - 1].bounds[3] = gone.bounds[3];
+        } else {
+            slots[0].bounds[1] = gone.bounds[1];
+        }
+        count--;
+    }
+    while (count < articleCount) {
+        var near = smallestSlot(rows);
+        var source = rows[near.row].slots[near.index];
+        rows.splice(near.row + 1, 0, {
+            slots: [{
+                cluster: source.cluster,
+                pieces: source.pieces,
+                photos: source.photos,
+                bounds: [
+                    source.bounds[0], layout.bounds[1], source.bounds[2], layout.bounds[3]
+                ],
+                isCopy: true
+            }]
+        });
+        count++;
+    }
+    return removed;
+}
+
+function slotsInOrder(layout) {
+    var slots = [];
+    for (var r = 0; r < layout.rows.length; r++) {
+        slots = slots.concat(layout.rows[r].slots);
+    }
+    return slots;
+}
+
+/**
+ * Дублює фрейми місця-зразка. Фото -- лише якщо воно є в новій статті.
+ */
+function createCopy(slot, withPhoto) {
+    var source = slot.cluster;
+    function duplicateFrame(frame) {
+        var copy = {};
+        for (var key in frame) {
+            if (frame.hasOwnProperty(key)) {
+                copy[key] = frame[key];
+            }
+        }
+        copy.item = frame.item.duplicate();
+        return copy;
+    }
+    var cluster = { headline: duplicateFrame(source.headline), members: [] };
+    var photoCopied = false;
+    slot.pieces = [cluster.headline.item];
+    slot.photos = [];
+    for (var i = 0; i < source.members.length; i++) {
+        var isPhoto = source.members[i].kind === "photo";
+        if (isPhoto && (!withPhoto || photoCopied)) {
+            continue;
+        }
+        var member = duplicateFrame(source.members[i]);
+        cluster.members.push(member);
+        if (isPhoto) {
+            photoCopied = true;
+            slot.photos.push(member.item);
+        } else {
+            slot.pieces.push(member.item);
+        }
+    }
+    slot.pieces.sort(function (a, b) {
+        return itemBounds(a)[0] - itemBounds(b)[0];
+    });
+    slot.cluster = cluster;
+}
+
+/**
+ * Втілює опис сторінки в документі: копії, видалення, нова ширина.
+ */
+function buildSlots(slots, removed, articles) {
+    var i, p;
+    // Спершу копії: зразком може бути й місце, яке ще не заповнено.
+    for (i = 0; i < slots.length; i++) {
+        if (slots[i].isCopy) {
+            createCopy(slots[i], !!articles[i].image_path);
+        }
+    }
+    for (i = 0; i < removed.length; i++) {
+        var gone = removed[i].pieces.concat(removed[i].photos);
+        for (p = 0; p < gone.length; p++) {
+            gone[p].remove();
+        }
+    }
+    for (i = 0; i < slots.length; i++) {
+        for (p = 0; p < slots[i].pieces.length; p++) {
+            var b = itemBounds(slots[i].pieces[p]);
+            slots[i].pieces[p].geometricBounds = [b[0], slots[i].bounds[1], b[2], slots[i].bounds[3]];
+        }
+    }
+}
+
+function bodyPiece(slot) {
+    return slot.pieces[slot.pieces.length - 1];
+}
+
+/**
+ * Сусідні статті навмисно мають різну кількість колонок (docs/requirements.md,
+ * розд. 5). Після перебудови сусідами можуть стати статті з однаковою -- тоді
+ * змінюємо меншу. Статтю з фото не чіпаємо: фото вирівняне по її колонках.
+ */
+function varyColumns(slots, pageNumber) {
+    function columns(index) {
+        return index >= 0 && index < slots.length
+            ? bodyPiece(slots[index]).textFramePreferences.textColumnCount : 0;
+    }
+    for (var i = 1; i < slots.length; i++) {
+        var current = columns(i);
+        if (current !== columns(i - 1) || current < MIN_COLUMNS) {
+            continue;
+        }
+        var order = slotArea(slots[i]) <= slotArea(slots[i - 1]) ? [i, i - 1] : [i - 1, i];
+        var changed = false;
+        for (var o = 0; o < order.length && !changed; o++) {
+            var target = order[o];
+            if (slots[target].photos.length > 0) {
+                continue;
+            }
+            var options = [current - 1, current + 1, current - 2, current + 2];
+            for (var c = 0; c < options.length && !changed; c++) {
+                if (options[c] >= MIN_COLUMNS && options[c] <= MAX_COLUMNS &&
+                    options[c] !== columns(target - 1) && options[c] !== columns(target + 1)) {
+                    bodyPiece(slots[target]).textFramePreferences.textColumnCount = options[c];
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) {
+            noteAttention(pageNumber, "сусідні статті мають однакову кількість колонок (" + current + ").");
+        }
+    }
+}
+
+function setHeight(item, height) {
+    var b = itemBounds(item);
+    item.geometricBounds = [b[0], b[1], b[0] + height, b[3]];
+}
+
+function moveSlotTo(slot, top) {
+    var shift = top - itemBounds(slot.pieces[0])[0];
+    var items = slot.pieces.concat(slot.photos);
+    for (var i = 0; i < items.length; i++) {
+        items[i].move(undefined, [0, shift]);
+    }
+}
+
+function textFits(item) {
+    try {
+        item.parentStory.recompose();
+    } catch (e) {
+        // overflows і сам змушує InDesign перерахувати рядки.
+    }
+    return !item.overflows;
+}
+
+/**
+ * Найменша висота (з точністю до 1 pt), за якої текст поміщається; maxHeight,
+ * якщо не поміщається й тоді.
+ */
+function neededHeight(item, maxHeight) {
+    var low = 0;
+    var high = Math.ceil(maxHeight);
+    setHeight(item, high);
+    if (!textFits(item)) {
+        return maxHeight;
+    }
+    while (high - low > 1) {
+        var middle = Math.floor((low + high) / 2);
+        setHeight(item, middle);
+        if (textFits(item)) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    return high;
+}
+
+/**
+ * Скільки висоти треба статті. Окремі фрейми заголовка й ліда при цьому
+ * отримують свою остаточну висоту: шаблонну, якщо вона підходить, або нову,
+ * якщо змінилась кількість рядків.
+ */
+function measureSlot(slot, maxHeight) {
+    var used = 0;
+    var top = itemBounds(slot.pieces[0])[0];
+    for (var i = 0; i < slot.pieces.length - 1; i++) {
+        var piece = slot.pieces[i];
+        var height = itemBounds(piece)[2] - itemBounds(piece)[0];
+        var gap = itemBounds(slot.pieces[i + 1])[0] - itemBounds(piece)[2];
+        // Тимчасово високий фрейм заголовка накриває фото своєї ж статті.
+        var restoreWrap = suspendWrap(slot.photos);
+        var need;
+        try {
+            need = neededHeight(piece, maxHeight / 2);
+        } finally {
+            restoreWrap();
+        }
+        if (need <= height && need > height * 0.6) {
+            need = height;
+        }
+        setHeight(piece, need);
+        // Решта статті (з фото) -- слідом за новим низом цього фрейму.
+        var shift = need - height;
+        var rest = slot.pieces.slice(i + 1).concat(slot.photos);
+        for (var r = 0; r < rest.length; r++) {
+            rest[r].move(undefined, [0, shift]);
+        }
+        used += need + gap;
+    }
+    var total = used + neededHeight(bodyPiece(slot), maxHeight - used);
+    for (var p = 0; p < slot.photos.length; p++) {
+        total = Math.max(total, itemBounds(slot.photos[p])[2] - top);
+    }
+    return total;
+}
+
+/**
+ * Вимикає обтікання фото й повертає функцію, що його відновлює.
+ */
+function suspendWrap(photos) {
+    var saved = [];
+    for (var i = 0; i < photos.length; i++) {
+        var wrap = photos[i].textWrapPreferences;
+        saved.push({ wrap: wrap, mode: wrap.textWrapMode, offset: wrap.textWrapOffset });
+        wrap.textWrapMode = TextWrapModes.NONE;
+    }
+    return function () {
+        for (var s = 0; s < saved.length; s++) {
+            saved[s].wrap.textWrapMode = saved[s].mode;
+            try {
+                saved[s].wrap.textWrapOffset = saved[s].offset;
+            } catch (e) {
+                // Для цього режиму відступів немає.
+            }
+        }
+    };
+}
+
+/**
+ * Ділить висоту сторінки між рядами статей пропорційно тому, скільки місця
+ * справді займає їхній текст разом із фото. Викликається після вставки тексту.
+ * Якщо всім разом затісно, спершу narrowText() звужує текст усіх статей до
+ * дозволеної межі, і ділимо ще раз: одні статті мають запас, інші вже ні.
+ */
+function shareHeight(layout, pageNumber, narrowText) {
+    var rows = layout.rows;
+    var top = layout.bounds[0];
+    var pageHeight = layout.bounds[2] - top;
+    var available = pageHeight - layout.gap * (rows.length - 1);
+    var slots = slotsInOrder(layout);
+    var total = measureRows(layout, slots, top, pageHeight);
+    if (total > available) {
+        narrowText();
+        total = measureRows(layout, slots, top, pageHeight);
+    }
+
+    var cursor = top;
+    for (var r = 0; r < rows.length; r++) {
+        var bottom = cursor + rows[r].need * available / total;
+        for (var s = 0; s < rows[r].slots.length; s++) {
+            var slot = rows[r].slots[s];
+            moveSlotTo(slot, cursor);
+            setHeight(bodyPiece(slot), bottom - itemBounds(bodyPiece(slot))[0]);
+        }
+        cursor = bottom + layout.gap;
+    }
+    if (total < available * MOSTLY_FULL) {
+        noteAttention(
+            pageNumber, "тексту замало: він займає близько " + Math.round(100 * total / available) +
+            "% сторінки, рядки можуть бути розтягнуті."
+        );
+    }
+}
+
+/**
+ * Записує в кожен ряд потрібну йому висоту (need) і повертає їхню суму.
+ */
+function measureRows(layout, slots, top, pageHeight) {
+    var rows = layout.rows;
+    var r, s;
+
+    // Міряємо кожну статтю вгорі області, де для неї точно є місце. Чужі фото
+    // тим часом не повинні відштовхувати її текст.
+    for (s = 0; s < slots.length; s++) {
+        var foreign = [];
+        for (r = 0; r < slots.length; r++) {
+            if (r !== s) {
+                foreign = foreign.concat(slots[r].photos);
+            }
+        }
+        var restoreWrap = suspendWrap(foreign);
+        try {
+            moveSlotTo(slots[s], top);
+            slots[s].need = measureSlot(slots[s], pageHeight);
+        } finally {
+            restoreWrap();
+        }
+    }
+
+    var total = 0;
+    for (r = 0; r < rows.length; r++) {
+        rows[r].need = 0;
+        for (s = 0; s < rows[r].slots.length; s++) {
+            rows[r].need = Math.max(rows[r].need, rows[r].slots[s].need);
+        }
+        total += rows[r].need;
+    }
+    return total;
+}
+
+/**
+ * Розкладає статті на сторінку. Якщо місць більше чи менше, ніж статей, і
+ * будова сторінки зрозуміла -- прибирає або додає місця. Інакше сторінка
+ * лишається без ЖОДНИХ змін: усе перевіряємо до першої заміни.
  */
 function applyArticlesToPage(page, pagePlan, ctx) {
     function skip(reason) {
         log("[Рівень 2] Сторінка " + pagePlan.page + ": " + reason + " -- пропущено без змін.");
         SKIPPED_PAGES.push(pagePlan.page + " (" + reason + ")");
+    }
+
+    // Буквально всі фрейми з роллю й стилем -- щоб було видно, чому якийсь із
+    // них не розпізнано як статтю.
+    function logFrames(clusters) {
+        for (var c = 0; c < clusters.length; c++) {
+            log(
+                "[Рівень 2] Сторінка " + pagePlan.page + ": місце під статтю #" + (c + 1) + " -- " +
+                describeClusterForLog(clusters[c])
+            );
+        }
+        var allFrames = collectPageFrames(page, ctx);
+        for (var a = 0; a < allFrames.length; a++) {
+            log(
+                "[Рівень 2] Сторінка " + pagePlan.page + ": фрейм #" + (a + 1) + " -- " +
+                describeFrameForLog(allFrames[a])
+            );
+        }
     }
 
     if (!ctx.styleRoles && !ctx.sizeRoles) {
@@ -1065,30 +1607,31 @@ function applyArticlesToPage(page, pagePlan, ctx) {
 
     var grouping = findArticleClusters(page, ctx);
     var clusters = grouping.clusters;
+    var articleCount = pagePlan.articles.length;
     var i;
 
-    if (clusters.length !== pagePlan.articles.length ||
-        (ctx.styleRoles && grouping.unclaimed.length > 0)) {
-        // Буквально всі фрейми з роллю й стилем -- щоб було видно, чому
-        // якийсь із них не розпізнано як статтю.
-        for (i = 0; i < clusters.length; i++) {
-            log(
-                "[Рівень 2] Сторінка " + pagePlan.page + ": місце під статтю #" + (i + 1) + " -- " +
-                describeClusterForLog(clusters[i])
-            );
+    if (ctx.styleRoles && grouping.unclaimed.length > 0) {
+        logFrames(clusters);
+        skip("є текст без заголовка, незрозуміло до якої статті він належить");
+        return;
+    }
+
+    // layout -- опис рядів, або null: тоді фрейми лишаються, де були.
+    var layout = null;
+    var problem = "для цієї газети місця під статті ще не додаються й не прибираються";
+    if (ctx.plan.flexible_article_slots === true && ctx.styleRoles) {
+        var reading = readPageLayout(page, clusters);
+        if (typeof reading === "string") {
+            problem = reading;
+        } else {
+            layout = reading;
         }
-        var allFrames = collectPageFrames(page, ctx);
-        for (i = 0; i < allFrames.length; i++) {
-            log(
-                "[Рівень 2] Сторінка " + pagePlan.page + ": фрейм #" + (i + 1) + " -- " +
-                describeFrameForLog(allFrames[i])
-            );
-        }
+    }
+    if (!layout && clusters.length !== articleCount) {
+        logFrames(clusters);
         skip(
-            clusters.length !== pagePlan.articles.length
-                ? "місць під статті в шаблоні: " + clusters.length + ", статей у номері: " +
-                    pagePlan.articles.length
-                : "є текст без заголовка, незрозуміло до якої статті він належить"
+            "місць під статті в шаблоні: " + clusters.length + ", статей у номері: " +
+            articleCount + "; " + problem
         );
         return;
     }
@@ -1102,30 +1645,81 @@ function applyArticlesToPage(page, pagePlan, ctx) {
         return (a.sub_order || 0) - (b.sub_order || 0);
     });
 
-    var fillsByArticle = [];
+    var removed = [];
+    var slots = [];
+    if (layout) {
+        removed = matchSlotCount(layout, articleCount);
+        slots = slotsInOrder(layout);
+        clusters = [];
+        for (i = 0; i < slots.length; i++) {
+            clusters.push(slots[i].cluster);
+        }
+    }
+
     for (i = 0; i < articles.length; i++) {
         if (!articles[i].title || !articles[i].body) {
             skip("стаття '" + articles[i].slug + "' без заголовка або тексту");
             return;
         }
-        var fills = planArticleFill(clusters[i], articles[i], ctx);
-        if (!fills) {
+        if (!planArticleFill(clusters[i], articles[i], ctx)) {
             skip("у шаблоні немає фрейму для тексту статті '" + articles[i].slug + "'");
             return;
         }
+    }
+
+    // --- Від цього місця сторінка змінюється. ---
+    if (layout) {
+        buildSlots(slots, removed, articles);
+        for (i = 0; i < slots.length; i++) {
+            clusters[i] = slots[i].cluster;
+        }
+        if (removed.length > 0) {
+            noteAttention(
+                pagePlan.page, "прибрано місць під статті: " + removed.length + " (статей у номері: " +
+                articleCount + ")."
+            );
+        }
+    }
+
+    var fillsByArticle = [];
+    for (i = 0; i < articles.length; i++) {
+        var fills = planArticleFill(clusters[i], articles[i], ctx);
+        for (var f = 0; f < fills.length; f++) {
+            insertParts(fills[f].frame.item, fills[f].parts, ctx);
+        }
         fillsByArticle.push(fills);
+        applyHeadlineFontAlternation(
+            clusters[i].headline.item, ctx.plan, i, pagePlan.page, articles[i].slug
+        );
+    }
+
+    if (layout) {
+        for (i = 0; i < slots.length; i++) {
+            if (slots[i].isCopy) {
+                noteAttention(pagePlan.page, "додано місце під статтю '" + articles[i].slug + "'.");
+            }
+        }
+        if (removed.length > 0 || articleCount > grouping.clusters.length) {
+            varyColumns(slots, pagePlan.page);
+        }
+        shareHeight(layout, pagePlan.page, function () {
+            for (var a = 0; a < fillsByArticle.length; a++) {
+                for (var b = 0; b < fillsByArticle[a].length; b++) {
+                    var narrow = fillsByArticle[a][b];
+                    narrowText(narrow.frame.item, narrow.parts, ctx.minScale);
+                }
+            }
+        });
     }
 
     for (i = 0; i < articles.length; i++) {
         var article = articles[i];
         var fits = true;
-        for (var f = 0; f < fillsByArticle[i].length; f++) {
-            var fill = fillsByArticle[i][f];
-            fits = fillFrame(fill.frame.item, fill.parts, ctx) && fits;
+        for (var p = 0; p < fillsByArticle[i].length; p++) {
+            fits = fitFrameText(
+                fillsByArticle[i][p].frame.item, fillsByArticle[i][p].parts, ctx
+            ) && fits;
         }
-        applyHeadlineFontAlternation(
-            clusters[i].headline.item, ctx.plan, i, pagePlan.page, article.slug
-        );
         log(
             "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug +
             "': вставлено повністю (фрейм id " + clusters[i].headline.item.id + ")."
@@ -1172,20 +1766,27 @@ function main() {
     var doc = app.open(docFile);
     setRunningHeaderVariables(doc, meta.issueDate, meta.issueNumber);
 
-    var ctx = buildContext(doc, plan);
-    ctx.subheadlineSample = findSubheadlineSample(ctx);
+    // Документи газет міряються в міліметрах; тут усі відстані -- у пунктах.
+    var previousUnit = app.scriptPreferences.measurementUnit;
+    app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+    try {
+        var ctx = buildContext(doc, plan);
+        ctx.subheadlineSample = findSubheadlineSample(ctx);
 
-    for (var i = 0; i < plan.pages.length; i++) {
-        var pagePlan = plan.pages[i];
-        if (pagePlan.status !== "planned" && pagePlan.status !== "planned_page1_special") {
-            continue; // ручні/спеціальні/поза межами/порожні сторінки не чіпаємо
+        for (var i = 0; i < plan.pages.length; i++) {
+            var pagePlan = plan.pages[i];
+            if (pagePlan.status !== "planned" && pagePlan.status !== "planned_page1_special") {
+                continue; // ручні/спеціальні/поза межами/порожні сторінки не чіпаємо
+            }
+            var page = doc.pages.item(pagePlan.page - 1);
+            if (pagePlan.status === "planned_page1_special") {
+                applyMifPage1Special(page, pagePlan, ctx);
+            } else {
+                applyArticlesToPage(page, pagePlan, ctx);
+            }
         }
-        var page = doc.pages.item(pagePlan.page - 1);
-        if (pagePlan.status === "planned_page1_special") {
-            applyMifPage1Special(page, pagePlan, ctx);
-        } else {
-            applyArticlesToPage(page, pagePlan, ctx);
-        }
+    } finally {
+        app.scriptPreferences.measurementUnit = previousUnit;
     }
 
     if (SKIPPED_PAGES.length > 0) {

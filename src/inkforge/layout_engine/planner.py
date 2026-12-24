@@ -78,6 +78,7 @@ class LayoutPlan:
     max_horizontal_scale: int = MAX_HORIZONTAL_SCALE
     page1_layout: dict[str, str] | None = None
     inline_headline_min_point_size: float | None = None
+    flexible_article_slots: bool = False
     pages: list[PagePlan] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -97,6 +98,7 @@ def build_layout_plan(manifest: dict[str, Any], profile: NewspaperProfile) -> La
         headline_font_alternation=profile.headline_font_alternation,
         page1_layout=asdict(profile.page1_layout) if profile.page1_layout is not None else None,
         inline_headline_min_point_size=profile.inline_headline_min_point_size,
+        flexible_article_slots=profile.flexible_article_slots,
     )
 
     seen_pages: set[int] = set()

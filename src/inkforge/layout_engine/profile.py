@@ -89,6 +89,7 @@ class NewspaperProfile:
     notes: str
     page1_layout: Page1Layout | None = None
     inline_headline_min_point_size: float | None = None
+    flexible_article_slots: bool = False
 
     def color_mode_for_page(self, page: int) -> str | None:
         """Return the spread's color mode for ``page``, or None if unknown."""
@@ -227,6 +228,10 @@ def _profile_from_dict(raw: dict[str, Any]) -> NewspaperProfile:
             f"Некоректне поле inline_headline_min_point_size: {inline_headline_min!r}"
         )
 
+    flexible_article_slots = raw.get("flexible_article_slots", False)
+    if not isinstance(flexible_article_slots, bool):
+        raise ProfileError(f"Некоректне поле flexible_article_slots: {flexible_article_slots!r}")
+
     return NewspaperProfile(
         id=raw["id"],
         display_name=raw["display_name"],
@@ -249,4 +254,5 @@ def _profile_from_dict(raw: dict[str, Any]) -> NewspaperProfile:
         notes=raw["notes"],
         page1_layout=page1_layout,
         inline_headline_min_point_size=inline_headline_min,
+        flexible_article_slots=flexible_article_slots,
     )
