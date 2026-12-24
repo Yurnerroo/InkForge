@@ -88,6 +88,7 @@ class NewspaperProfile:
     samples_analyzed: list[str]
     notes: str
     page1_layout: Page1Layout | None = None
+    inline_headline_min_point_size: float | None = None
 
     def color_mode_for_page(self, page: int) -> str | None:
         """Return the spread's color mode for ``page``, or None if unknown."""
@@ -218,6 +219,14 @@ def _profile_from_dict(raw: dict[str, Any]) -> NewspaperProfile:
         except (KeyError, TypeError) as exc:
             raise ProfileError(f"Некоректне поле page1_layout: {page1_layout_raw!r}") from exc
 
+    inline_headline_min = raw.get("inline_headline_min_point_size")
+    if inline_headline_min is not None and (
+        isinstance(inline_headline_min, bool) or not isinstance(inline_headline_min, (int, float))
+    ):
+        raise ProfileError(
+            f"Некоректне поле inline_headline_min_point_size: {inline_headline_min!r}"
+        )
+
     return NewspaperProfile(
         id=raw["id"],
         display_name=raw["display_name"],
@@ -239,4 +248,5 @@ def _profile_from_dict(raw: dict[str, Any]) -> NewspaperProfile:
         samples_analyzed=list(raw["samples_analyzed"]),
         notes=raw["notes"],
         page1_layout=page1_layout,
+        inline_headline_min_point_size=inline_headline_min,
     )

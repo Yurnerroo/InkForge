@@ -28,6 +28,8 @@ from .models import ArticleContent, IssueContent, PageContent
 
 TEXT_EXTENSIONS = {".docx", ".doc", ".txt"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+UNSUPPORTED_IMAGE_EXTENSIONS = {".webp", ".jfif", ".heic", ".heif", ".avif", ".gif", ".bmp"}
+"""Photos the layout artist may drop in, but that Level 2 does not place."""
 
 FONTS_FOLDER_NAME = "FONTS"
 """Назва обов'язкової підпапки випуску з файлами шрифтів (.ttf/.otf/.ttc) —
@@ -87,13 +89,27 @@ def _scan_page_folder(folder: Path) -> PageContent:
             grouped.setdefault(stem, {})["text"] = file
         elif suffix in IMAGE_EXTENSIONS:
             grouped.setdefault(stem, {})["image"] = file
+        elif suffix in UNSUPPORTED_IMAGE_EXTENSIONS:
+            page.folder_warnings.append(
+                f"Фото '{file.name}' пропущено: формат {suffix} не підтримується. "
+                "Збережіть його як .jpg, .png або .tif з тією самою назвою."
+            )
         else:
             page.folder_warnings.append(f"Unrecognized file skipped: {file.name}")
 
+    unmatched_photos: list[Path] = []
     seen_orders: dict[int, str] = {}
     for stem, files in sorted(grouped.items()):
+        # A photo without a text of the same name is not an article: counting
+        # it as one would make Level 2 look for a frame that does not exist.
+        if "text" not in files:
+            unmatched_photos.append(files["image"])
+            continue
+
         match = _STEM_PATTERN.match(stem)
         if not match:
+            if "image" in files:
+                unmatched_photos.append(files["image"])
             page.folder_warnings.append(
                 f"File name doesn't match '{{page}}_{{order}}_{{slug}}' pattern: {stem}"
             )
@@ -131,21 +147,7 @@ def _scan_page_folder(folder: Path) -> PageContent:
             else:
                 image_warnings.extend(image_info.warnings)
 
-        text_path = files.get("text")
-        if text_path is None:
-            article = ArticleContent(
-                page=folder.name,
-                order=order,
-                slug=slug,
-                image_path=image_path,
-                image_info=image_info,
-            )
-            article.warnings.extend(base_warnings)
-            article.warnings.append("Photo found without a matching text file")
-            article.warnings.extend(image_warnings)
-            page.articles.append(article)
-            continue
-
+        text_path = files["text"]
         texts = read_text_metrics_multi(text_path)
         multi = len(texts) > 1
         for sub_order, text in enumerate(texts):
@@ -180,4 +182,36 @@ def _scan_page_folder(folder: Path) -> PageContent:
             page.articles.append(article)
 
     page.articles.sort(key=lambda a: (a.order, a.sub_order))
+    _warn_about_unmatched_photos(page, unmatched_photos)
     return page
+
+
+def _warn_about_unmatched_photos(page: PageContent, photos: list[Path]) -> None:
+    """Report photos no article claims, naming the texts still without one.
+
+    The pairing itself is left to the layout artist: the convention is an
+    identical file name (docs/content-structure.md), so we never guess.
+    """
+
+    if not photos:
+        return
+
+    free_stems = list(
+        dict.fromkeys(
+            article.text_path.stem
+            for article in page.articles
+            if article.sub_order == 0 and article.text_path and article.image_path is None
+        )
+    )
+    for photo in photos:
+        if free_stems:
+            hint = (
+                "Дайте йому назву тексту, до якого воно належить: "
+                + ", ".join(f"'{stem}{photo.suffix}'" for stem in free_stems)
+                + "."
+            )
+        else:
+            hint = "Усі статті цієї сторінки вже мають фото."
+        page.folder_warnings.append(
+            f"Фото '{photo.name}' не буде використано: немає тексту з такою самою назвою. {hint}"
+        )

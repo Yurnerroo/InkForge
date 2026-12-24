@@ -208,6 +208,17 @@ page1_layout:
         load_profile(profile_path)
 
 
+def test_only_mif_profile_sets_inline_headline_size() -> None:
+    profiles_dir = Path(__file__).resolve().parents[2] / "profiles"
+
+    sizes = {
+        name: load_profile_by_id(name, profiles_dir).inline_headline_min_point_size
+        for name in ("mif", "ty_i_ya", "dyhovnist")
+    }
+
+    assert sizes == {"mif": 12, "ty_i_ya": None, "dyhovnist": None}
+
+
 def test_mif_profile_carries_confirmed_page1_layout() -> None:
     """MIF is the only newspaper with a confirmed page1_layout so far (see
     profiles/mif.yaml notes on Rule A/B)."""

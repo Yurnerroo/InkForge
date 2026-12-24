@@ -1,58 +1,32 @@
 /*
  * InkForge — Рівень 2, виконавець ExtendScript (Adobe InDesign).
  *
- * СТАТУС: частковий, НЕ перевірений на реальному InDesign (у середовищі
- * розробки немає встановленого InDesign). Реалізовано:
+ * СТАТУС: частковий. Запускався на реальному InDesign 2021 (MIF, вересень
+ * 2026) у старішій версії; поточна версія перевірена лише на імітації
+ * InDesign (tests/extendscript/). Реалізовано:
  *
- *   1. Preflight шрифтів — звірка layout_plan.json (fonts_installed /
- *      fonts_substituted, взяті з профілю газети) з реальним статусом
- *      шрифтів на цій машині через app.fonts.
- *   2. Простановка змінних колонтитула (дата випуску, номер) через
- *      Text Variables документа.
- *   3. Геометричне групування кількох статей на одному розвороті
- *      (findArticleClusters) + relink фото за знайденими кластерами
-  *      (applyArticlesToPage) — коли є розв'язана мапа
-  *      paragraph_style_roles (наразі MIF; див. docs/architecture.md,
-  *      "Групування кількох статей...") АБО, якщо її немає,
-  *      character_size_roles як fallback-класифікація ролі фрейму за
-  *      character-level розміром шрифту (лише бінарний headline/body,
-  *      наразі Духовність; див. resolveRoleByCharacterSize нижче).
-  *      Алгоритм перевірено на офлайн-аналізі IDML
-  *      (samples/article_clusters.py, не в git), але НЕ на реальному
-  *      InDesign — тому діє захисний принцип "не вгадувати": якщо
-  *      кількість знайдених кластерів не збігається з кількістю
-  *      запланованих статей, сторінка пропускається без жодних змін.
- *   4. Вставка реального тексту заголовка/ліда/тіла статті у знайдені
- *      фрейми (за роллю headline/lead_intro/body у кожному кластері),
- *      джерело — структурований розбір .docx/.txt у Рівні 1
- *      (content_checker.docreader). Якщо для статті title/lead/body
- *      порожні (Рівень 1 не зміг розпізнати структуру), відповідний
- *      фрейм лишається без змін, а не затирається порожнім текстом.
- *   5. Підтискання overset-тексту (fitFrameText) — якщо вставлений текст
- *      не поміщається у фрейм, Horizontal Scale поступово зменшується зі
- *      100% до нижньої межі з layout_plan.json (min_horizontal_scale,
- *      за замовчуванням 97%), як робить верстальниця вручну. Якщо текст
- *      лишається overset навіть на межі — пишеться попередження в лог,
- *      фрейм НЕ чіпається далі (зменшення/прибирання фото не
- *      автоматизовано, потребує підтвердження пріоритету дій у
- *      верстальниці).
- *   6. Чергування шрифту заголовка (applyHeadlineFontAlternation) — лише
- *      коли layout_plan.json несе підтверджене правило
- *      headline_font_alternation (наразі тільки "Ти і Я"; див.
- *      profiles/ty_i_ya.yaml): сусідні статті на сторінці отримують
- *      почергово різний з 2 заданих шрифтів. Якщо шрифт не встановлено на
- *      машині — пропускається з попередженням у лог, а не підміняється.
+ *   1. Preflight шрифтів (checkFonts).
+ *   2. Змінні колонтитула: дата випуску, номер (setRunningHeaderVariables).
+ *   3. Групування фреймів сторінки навколо заголовків (findArticleClusters).
+ *      Стаття може лежати цілою в одному фреймі або бути розділена на фрейм
+ *      заголовка і фрейм(и) ліда/тіла -- підтримуються обидва варіанти.
+ *   4. Вставка статті повністю (fillFrame): старе форматування скидається,
+ *      кожна частина отримує оформлення такої самої частини шаблону.
+ *   5. Заміна фото; якщо фото не надали -- попередження.
+ *   6. Підтискання Horizontal Scale тексту (не заголовка) до 97%
+ *      (fitFrameText).
+ *   7. Чергування шрифту заголовка, де правило підтверджено
+ *      (applyHeadlineFontAlternation, наразі "Ти і Я").
+ *   8. Сторінка 1 МІФ за фіксованими фреймами (applyMifPage1Special).
+ *
+ * Якщо кількість місць у шаблоні не збігається з кількістю статей, або для
+ * якоїсь статті немає місця, сторінка лишається без жодних змін.
  *
  * ЩЕ НЕ РЕАЛІЗОВАНО (навмисно, не забуто):
- *   - Динамічне додавання/видалення фреймів під новий обсяг тексту, коли
- *     самого підтискання Horizontal Scale (п.5) недостатньо — точний
- *     пріоритет дій (зменшити фото → прибрати фото → ручне втручання)
- *     потребує підтвердження у верстальниці (див.
- *     docs/architecture.md, "Відкриті питання").
- *   - Духовність: character_size_roles дає лише бінарний headline/body —
-  *     градація підзаголовок/кікер/лід (lead_intro) для цієї газети
-  *     невідома, тому lead-фрейм там просто не заповнюється (немає такої
-  *     ролі), а не вгадується.
+ *   - Додавання/видалення фреймів під іншу кількість статей.
+ *   - Tracking і зменшення/прибирання фото, коли тексту забагато.
+ *   - Виділення слів усередині абзацу (напр. рожеві дати в прогнозі
+ *     магнітних бур): абзац отримує одне оформлення.
  *
  * Вхід: шлях до layout_plan.json (записаного `inkforge-plan`) і шлях до
  * файла-основи (.indd попереднього випуску цієї газети).
@@ -84,6 +58,9 @@ var RUN_LOG = [];
 // кількість кластерів/ролей) -- НЕ ручні сторінки на кшталт 8, а справжні
 // збої автоматизації, які варто показати верстальниці окремим підсумком.
 var SKIPPED_PAGES = [];
+// Сторінки, що заповнені, але потребують ока верстальниці: старе фото, текст
+// не поміщається, стаття для ручної вставки.
+var ATTENTION = [];
 
 function log(message) {
     $.writeln(message);
@@ -228,7 +205,6 @@ function describeClusterForLog(cluster) {
     }
     var bounds = cluster.headline.bounds;
     return "id=" + cluster.headline.item.id +
-        (cluster.headline.isComboHeadline ? " (комбо: заголовок+тіло в одному фреймі)" : "") +
         ", bounds=[" + bounds.join(", ") + "], текст=\"" + headlineText + "\"";
 }
 
@@ -339,18 +315,17 @@ function resolveRoleByCharacterSize(tf, sizeRoles) {
 
 /**
  * Збирає всі текстові й графічні фрейми, розміщені на цій сторінці (сама
- * модель InDesign вже коректно прив'язує елементи до сторінки -- на
- * відміну від ручного парсингу IDML-XML, тут не потрібен окремий фільтр
- * "сміття на монтажному столі", InDesign сам його не поверне в page.*).
- * Повертає масив {item, kind, role, bounds}; role може бути null (не
- * підтримувана роль -- фрейм ігнорується подальшою кластеризацією, але
- * лишається в списку для діагностики). "sizeRoles" (profiles/*.yaml поле
- * `character_size_roles`) -- опціональний fallback, коли роль за стилем
- * абзацу не визначилась (null/невідомий стиль); передайте null, щоб його
- * не використовувати.
+ * модель InDesign вже коректно прив'язує елементи до сторінки -- фрейми з
+ * монтажного столу в page.* не потрапляють). Повертає масив
+ * {item, kind, role, bounds, styleName, paragraphCount}; role може бути null
+ * (фрейм ігнорується групуванням, але лишається для діагностики).
+ *
+ * Роль тут означає лише "чим фрейм ПОЧИНАЄТЬСЯ". Чи містить він цілу статтю,
+ * вирішує frameHoldsBody().
  */
-function collectPageFrames(page, styleToRole, sizeRoles) {
+function collectPageFrames(page, ctx) {
     var frames = [];
+    var seenStories = {};
 
     var textFrames = page.textFrames.everyItem().getElements();
     for (var i = 0; i < textFrames.length; i++) {
@@ -359,26 +334,30 @@ function collectPageFrames(page, styleToRole, sizeRoles) {
         var styleName = null;
         var paragraphCount = 0;
         try {
+            // Зв'язані (threaded) фрейми мають одну спільну історію -- беремо
+            // лише перший, інакше та сама стаття порахувалась би двічі.
+            var storyKey = "s" + tf.parentStory.id;
+            if (seenStories[storyKey]) {
+                continue;
+            }
+            seenStories[storyKey] = true;
+
             paragraphCount = tf.parentStory.paragraphs.length;
             if (paragraphCount > 0) {
-                styleName = tf.parentStory.paragraphs.item(0).appliedParagraphStyle.name;
-                role = styleToRole[styleName] || null;
+                var first = describeParagraph(tf.parentStory.paragraphs.item(0));
+                styleName = first.styleName;
+                role = ctx.styleToRole[styleName] || null;
+                if (role === "body" && ctx.inlineHeadlineMin !== null &&
+                    first.pointSize >= ctx.inlineHeadlineMin) {
+                    role = "headline";
+                }
             }
         } catch (e) {
             role = null;
         }
-        if (role === null && sizeRoles) {
-            role = resolveRoleByCharacterSize(tf, sizeRoles);
+        if (role === null && ctx.sizeRoles) {
+            role = resolveRoleByCharacterSize(tf, ctx.sizeRoles);
         }
-        // "styleName" -- лише для діагностики (describeFrameForLog): яка
-        // назва стилю абзацу реально застосована, навіть якщо роль не
-        // розв'язалась -- саме це потрібно, щоб зрозуміти, чому фрейм не
-        // потрапив у кластер заголовків (стиль не в paragraph_style_roles?
-        // порожній фрейм? інша роль?). "paragraphCount" -- потрібен для
-        // "комбо"-евристики в findArticleClusters (див. коментар там):
-        // фрейм зі стилем "kicker_or_page_badge", але з КІЛЬКОМА абзацами
-        // -- це не рубрика/номер сторінки, а ціла міні-стаття
-        // заголовок+тіло в одному фреймі.
         frames.push({
             item: tf,
             kind: "text",
@@ -411,48 +390,34 @@ function collectPageFrames(page, styleToRole, sizeRoles) {
 }
 
 /**
- * "Комбо"-евристика для findArticleClusters: у реальних шаблонах MIF роль
- * "kicker_or_page_badge" (стиль Zag_small) насправді перевикористовується
- * для ТРЬОХ різних речей -- (1) мітка рубрики в один рядок ("треба
- * знати"), (2) бейдж номера сторінки (одна цифра), і (3) ціла міні-стаття
- * "заголовок+тіло" в ОДНОМУ текстовому фреймі (коротка замітка без
- * окремого лід/тіло-фрейму). Випадки (1)/(2) -- завжди ОДИН абзац;
- * випадок (3) -- ЗАВЖДИ кілька абзаців (заголовок + хоч один абзац тіла).
- * Це підтверджений на реальних сторінках MIF (2, 3, 7) сигнал: якщо
- * кількість абзаців у фреймі з цією роллю >= COMBO_MIN_PARAGRAPHS, фрейм
- * трактується як додатковий кандидат-заголовок статті (isComboHeadline),
- * а не як кікер/номер сторінки. Ризик хибного спрацювання лишається (див.
- * docs/architecture.md, "Групування кількох статей..."), тож це не
- * ввімкнено для інших ролей -- лише для цієї конкретної, вже підтвердженої
- * неоднозначності.
+ * Роль "kicker_or_page_badge" (стиль Zag_small у MIF) позначає і рубрику чи
+ * номер сторінки (завжди ОДИН абзац), і заголовок цілої статті в тому самому
+ * фреймі (завжди КІЛЬКА абзаців). Розрізняємо за кількістю абзаців.
  */
 var COMBO_ELIGIBLE_ROLE = "kicker_or_page_badge";
 var COMBO_MIN_PARAGRAPHS = 2;
 
+function startsArticle(frame) {
+    if (frame.kind !== "text") {
+        return false;
+    }
+    return frame.role === "headline" ||
+        (frame.role === COMBO_ELIGIBLE_ROLE && frame.paragraphCount >= COMBO_MIN_PARAGRAPHS);
+}
+
 /**
- * Групує фрейми сторінки навколо кожного заголовка (роль "headline", або
- * "комбо"-кандидат -- див. COMBO_ELIGIBLE_ROLE вище) -- перевірений на MIF
- * алгоритм (див. docs/architecture.md, "Групування кількох статей...";
- * samples/article_clusters.py -- офлайн-валідація на реальних
- * IDML-зразках). Повертає кластери у порядку читання заголовків (згори
- * вниз, потім зліва направо); "members" містить решту фреймів
- * (лід/тіло/фото), приписаних до цього заголовка -- для комбо-кластерів
- * зазвичай ПОРОЖНІЙ (увесь вміст уже лежить у самому headline-фреймі, див.
- * cluster.headline.isComboHeadline в applyArticlesToPage).
+ * Групує фрейми сторінки навколо кожного заголовка (див.
+ * docs/architecture.md, "Групування кількох статей..."). Повертає
+ * {clusters, unclaimed}: кластери у порядку читання (згори вниз, потім зліва
+ * направо), і текстові фрейми ліда/тіла, що не дістались жодному заголовку.
  */
-function findArticleClusters(page, styleToRole, sizeRoles) {
-    var frames = collectPageFrames(page, styleToRole, sizeRoles);
+function findArticleClusters(page, ctx) {
+    var frames = collectPageFrames(page, ctx);
 
     var headlines = [];
     for (var i = 0; i < frames.length; i++) {
-        var f = frames[i];
-        if (f.role === "headline") {
-            f.isComboHeadline = false;
-            headlines.push(f);
-        } else if (f.kind === "text" && f.role === COMBO_ELIGIBLE_ROLE &&
-            f.paragraphCount >= COMBO_MIN_PARAGRAPHS) {
-            f.isComboHeadline = true;
-            headlines.push(f);
+        if (startsArticle(frames[i])) {
+            headlines.push(frames[i]);
         }
     }
     headlines.sort(function (a, b) {
@@ -467,9 +432,10 @@ function findArticleClusters(page, styleToRole, sizeRoles) {
         clusters.push({ headline: headlines[h], members: [] });
     }
 
-    for (var f2 = 0; f2 < frames.length; f2++) {
-        var frame = frames[f2];
-        if (frame.role === null || frame.role === "headline" || frame.isComboHeadline) {
+    var unclaimed = [];
+    for (var f = 0; f < frames.length; f++) {
+        var frame = frames[f];
+        if (frame.role === null || startsArticle(frame)) {
             continue;
         }
         var candidates = [];
@@ -479,7 +445,10 @@ function findArticleClusters(page, styleToRole, sizeRoles) {
             }
         }
         if (candidates.length === 0) {
-            continue; // немає заголовка вище -- лишається непризначеним, не вгадуємо
+            if (frame.role === "lead_intro" || frame.role === "body") {
+                unclaimed.push(frame);
+            }
+            continue; // немає заголовка вище -- не вгадуємо
         }
         var sameColumn = [];
         for (var k = 0; k < candidates.length; k++) {
@@ -498,24 +467,12 @@ function findArticleClusters(page, styleToRole, sizeRoles) {
         clusters[bestIdx].members.push(frame);
     }
 
-    return clusters;
+    return { clusters: clusters, unclaimed: unclaimed };
 }
 
 /**
- * Знаходить перший member-фрейм з роллю "photo" у кластері, або null.
- */
-function findPhotoMember(cluster) {
-    for (var i = 0; i < cluster.members.length; i++) {
-        if (cluster.members[i].role === "photo") {
-            return cluster.members[i];
-        }
-    }
-    return null;
-}
-
-/**
- * Знаходить перший member-фрейм з заданою роллю (напр. "lead_intro" чи
- * "body") у кластері, або null.
+ * Знаходить перший member-фрейм з заданою роллю (напр. "photo",
+ * "lead_intro" чи "body") у кластері, або null.
  */
 function findMemberByRole(cluster, role) {
     for (var i = 0; i < cluster.members.length; i++) {
@@ -543,133 +500,314 @@ function firstStyleNameForRole(paragraphStyleRoles, role) {
 }
 
 /**
- * Застосовує стиль абзацу-підзаголовка (paragraph_style_roles.subheadline
- * з profiles/*.yaml) до вказаних абзаців історії фрейму за їхніми 0-based
- * індексами (мають відповідати позиціям абзаців "\n"-розділеного body
- * після вставки через setFrameText -- порядок гарантовано збігається, бо
- * setFrameText лише міняє "\n" на "\r", не змінюючи кількість/порядок
- * абзаців). Мовчки нічого не робить, якщо indices порожній, стиль не
- * задано, або сам стиль не знайдено в документі (профіль газети без ролі
- * "subheadline" -- не помилка, просто фіча не застосовується).
+ * Усе, що функціям верстки потрібно знати про газету, в одному об'єкті.
  */
-function applySubheadingStyles(item, indices, subheadStyleName) {
-    if (!indices || indices.length === 0 || !subheadStyleName) {
-        return;
-    }
-    var style;
-    try {
-        var doc = item.parentStory.parent;
-        style = doc.paragraphStyles.itemByName(subheadStyleName);
-        if (!style.isValid) {
-            return;
+function buildContext(doc, plan) {
+    var styleRoles = plan.paragraph_style_roles;
+    var hasStyleRoles = !!styleRoles && typeof styleRoles === "object";
+    var sizeRoles = plan.character_size_roles;
+    var hasSizeRoles = !!sizeRoles && typeof sizeRoles === "object" &&
+        typeof sizeRoles.body_point_size_max === "number" &&
+        typeof sizeRoles.headline_like_point_size_min === "number";
+    return {
+        doc: doc,
+        plan: plan,
+        styleRoles: hasStyleRoles ? styleRoles : null,
+        styleToRole: hasStyleRoles ? buildStyleToRoleMap(styleRoles) : {},
+        sizeRoles: hasSizeRoles ? sizeRoles : null,
+        inlineHeadlineMin: typeof plan.inline_headline_min_point_size === "number"
+            ? plan.inline_headline_min_point_size : null,
+        minScale: plan.min_horizontal_scale || 97,
+        maxScale: plan.max_horizontal_scale || 102,
+        subheadlineSample: null
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Форматування: беремо за зразок абзаци самого шаблону.
+//
+// Верстальниця оформлює текст не лише стилями, а й локальними змінами поверх
+// них (у MIF тіло -- "Text" 9 pt Narrow, підзаголовок -- той самий "Text", але
+// Narrow Bold великими літерами). Тому перед заміною тексту запам'ятовуємо,
+// як у ЦЬОМУ фреймі виглядають заголовок, лід, тіло й підзаголовок, а після
+// заміни скидаємо старе форматування і ставимо запам'ятоване за роллю абзацу.
+// Без скидання InDesign лишає старе форматування на старих позиціях символів:
+// заголовок "зменшувався" посередині, у прогнозі рожевіли випадкові слова.
+// ---------------------------------------------------------------------------
+
+var PARAGRAPH_FORMAT_PROPS = [
+    "justification", "spanColumnType", "spanSplitColumnCount", "firstLineIndent",
+    "leftIndent", "rightIndent", "spaceBefore", "spaceAfter", "hyphenation"
+];
+// appliedFont -- перед fontStyle: зміна гарнітури скидає накреслення.
+var CHARACTER_FORMAT_PROPS = [
+    "appliedFont", "fontStyle", "pointSize", "leading", "capitalization",
+    "horizontalScale", "verticalScale", "tracking", "fillColor", "fillTint"
+];
+
+/**
+ * Найдовший однорідно оформлений фрагмент абзацу -- він і показує, як абзац
+ * виглядає "загалом" (перші слова тіла часто виділені жирним).
+ */
+function mainRange(paragraph) {
+    var ranges = paragraph.textStyleRanges.everyItem().getElements();
+    var best = null;
+    for (var i = 0; i < ranges.length; i++) {
+        if (best === null || String(ranges[i].contents).length > String(best.contents).length) {
+            best = ranges[i];
         }
-    } catch (e) {
-        return;
     }
-    var paragraphs = item.parentStory.paragraphs;
-    for (var i = 0; i < indices.length; i++) {
-        var idx = indices[i];
+    return best;
+}
+
+function describeParagraph(paragraph) {
+    var range = mainRange(paragraph);
+    return {
+        paragraph: paragraph,
+        range: range,
+        styleName: paragraph.appliedParagraphStyle.name,
+        length: String(paragraph.contents).replace(/\s+$/, "").length,
+        pointSize: range ? range.pointSize : 0,
+        isBoldCaps: !!range && /bold/i.test(String(range.fontStyle)) &&
+            range.capitalization === Capitalization.ALL_CAPS
+    };
+}
+
+function readProps(source, names) {
+    var values = {};
+    for (var i = 0; i < names.length; i++) {
         try {
-            if (idx >= 0 && idx < paragraphs.length) {
-                paragraphs.item(idx).appliedParagraphStyle = style;
-            }
+            values[names[i]] = source[names[i]];
         } catch (e) {
-            // Best effort -- one bad index shouldn't block the rest of layout.
+            // Властивість недоступна для цього абзацу -- лишиться зі стилю.
         }
     }
+    return values;
+}
+
+function captureFormat(info) {
+    return {
+        style: info.paragraph.appliedParagraphStyle,
+        paragraph: readProps(info.paragraph, PARAGRAPH_FORMAT_PROPS),
+        character: readProps(info.range, CHARACTER_FORMAT_PROPS)
+    };
 }
 
 /**
- * Застосовує заданий стиль абзацу до ДІАПАЗОНУ абзаців історії фрейму,
- * від "startIndex" (0-based, включно) до кінця. Критично для "комбо"-
- * кластерів (COMBO_ELIGIBLE_ROLE): заголовок і [лід і] тіло статті
- * вставляються ОДНИМ викликом setFrameText в один спільний фрейм/історію,
- * чий ВЛАСНИЙ стиль абзацу -- заголовковий/кікерний (напр. "Zag_small"),
- * розрахований на короткий 1-2-абзацний текст. Без цього кроку весь
- * багатоабзацний текст ліда й тіла лишається з тим самим (зазвичай значно
- * більшим за кеглем і з більшими міжабзацними відступами) заголовковим
- * стилем -- кожен абзац тіла статті виглядає як окремий "заголовок",
- * розкиданий по всій висоті фрейма, і викликає катастрофічний overset,
- * який Horizontal Scale (fitFrameText) не годен виправити. Мовчки нічого
- * не робить, якщо стиль не задано чи не знайдено в документі (профіль без
- * відповідної ролі -- не помилка, просто фікс не застосовується).
+ * Роль абзацу ВСЕРЕДИНІ фрейму статті. Підзаголовок розпізнається або за
+ * стилем із профілю, або як абзац тіла, набраний жирним великими літерами.
  */
-function applyStyleFromIndex(item, startIndex, styleName) {
-    if (!styleName || startIndex < 0) {
-        return;
-    }
-    var style;
-    try {
-        var doc = item.parentStory.parent;
-        style = doc.paragraphStyles.itemByName(styleName);
-        if (!style.isValid) {
-            return;
+function paragraphRole(info, ctx) {
+    var role = ctx.styleToRole[info.styleName] || null;
+    if (role === "body") {
+        if (ctx.inlineHeadlineMin !== null && info.pointSize >= ctx.inlineHeadlineMin) {
+            return "headline";
         }
-    } catch (e) {
-        return;
+        if (info.isBoldCaps) {
+            return "subheadline";
+        }
     }
+    return role;
+}
+
+/**
+ * Зразки оформлення з фрейму ДО заміни тексту: {first, lead_intro, body,
+ * subheadline}; відсутні -- null. "first" -- найперший непорожній абзац. За
+ * зразок тіла беремо найдовший абзац тіла.
+ */
+function sampleFormats(item, ctx) {
+    var samples = { first: null, lead_intro: null, body: null, subheadline: null };
     var paragraphs = item.parentStory.paragraphs;
-    for (var i = startIndex; i < paragraphs.length; i++) {
-        try {
-            paragraphs.item(i).appliedParagraphStyle = style;
-        } catch (e2) {
-            // Best effort -- one bad paragraph shouldn't block the rest.
+    var bodyLength = -1;
+    var profileSubheadline = null;
+    for (var i = 0; i < paragraphs.length; i++) {
+        var info = describeParagraph(paragraphs.item(i));
+        if (info.length === 0 || !info.range) {
+            continue;
+        }
+        if (samples.first === null) {
+            samples.first = captureFormat(info);
+        }
+        var role = paragraphRole(info, ctx);
+        if (role === "lead_intro" && samples.lead_intro === null) {
+            samples.lead_intro = captureFormat(info);
+        } else if (role === "body" && info.length > bodyLength) {
+            samples.body = captureFormat(info);
+            bodyLength = info.length;
+        } else if (role === "subheadline") {
+            // Те, як верстальниця робить насправді, важливіше за стиль профілю.
+            if (info.isBoldCaps && samples.subheadline === null) {
+                samples.subheadline = captureFormat(info);
+            } else if (profileSubheadline === null) {
+                profileSubheadline = captureFormat(info);
+            }
         }
     }
+    if (samples.subheadline === null) {
+        samples.subheadline = profileSubheadline;
+    }
+    return samples;
 }
 
 /**
- * Вставляє текст у фрейм замість поточного вмісту story. Абзаци у "text"
- * розділені "\n" (формат Рівня 1) -- перед вставкою заміняються на "\r"
- * (розрив абзацу в InDesign). Якщо "text" порожній -- нічого не робить і
- * повертає false (захисний принцип: не затирати наявний вміст фрейму,
- * якщо Рівень 1 не дав структурованого тексту для цієї статті).
+ * Чи лежить у фреймі, крім першого абзацу, ще й текст статті (лід, тіло чи
+ * підзаголовки). Другий рядок заголовка сюди не рахується.
  */
-function setFrameText(item, text) {
-    if (!text) {
-        return false;
-    }
-    try {
-        item.parentStory.contents = String(text).replace(/\n/g, "\r");
-        return true;
-    } catch (e) {
-        return false;
-    }
-}
-
-/**
- * Якщо вставлений текст не поміщається у фрейм (overset), пробує "підтиснути"
- * його через Horizontal Scale, крок за кроком зменшуючи від 100% до
- * "minScale" (нижня межа з layout_plan.json, за замовчуванням 97% --
- * див. docs/architecture.md, "Рівень 2"), як робить верстальниця вручну.
- * Це єдиний автоматичний спосіб боротьби з overset -- зменшення/прибирання
- * фото НЕ автоматизовано (потребує підтвердження пріоритету дій у
- * верстальниці, див. "Відкриті питання"). Верхня межа (max_horizontal_scale,
- * за замовчуванням 102%) зарезервована на майбутнє для протилежної задачі
- * (розтягнути закороткий текст) -- тут не використовується. Повертає true,
- * якщо текст вміщається (одразу або після підтискання); false, якщо лишився
- * overset навіть на мінімальному масштабі -- потребує ручного втручання.
- */
-function fitFrameText(item, minScale) {
-    try {
-        if (!item.overflows) {
+function frameHoldsBody(frame, ctx) {
+    var paragraphs = frame.item.parentStory.paragraphs;
+    for (var i = 1; i < paragraphs.length; i++) {
+        var info = describeParagraph(paragraphs.item(i));
+        var role = info.length > 0 ? paragraphRole(info, ctx) : null;
+        if (role === "lead_intro" || role === "body" || role === "subheadline") {
             return true;
         }
-    } catch (e) {
-        return true; // немає способу перевірити overset -- не гадаємо, лишаємо як є
     }
+    return false;
+}
 
-    var scale = 100;
-    while (item.overflows && scale > minScale) {
-        scale -= 1;
-        try {
-            item.texts[0].horizontalScale = scale;
-        } catch (e2) {
-            break;
+/**
+ * Шукає в документі зразок підзаголовка для фреймів, де минулого разу
+ * підзаголовків не було. Викликається до будь-яких змін.
+ */
+function findSubheadlineSample(ctx) {
+    var pages = ctx.plan.pages;
+    for (var i = 0; i < pages.length; i++) {
+        if (pages[i].status !== "planned") {
+            continue;
+        }
+        var frames = ctx.doc.pages.item(pages[i].page - 1).textFrames.everyItem().getElements();
+        for (var f = 0; f < frames.length; f++) {
+            var sample = sampleFormats(frames[f], ctx).subheadline;
+            if (sample) {
+                return sample;
+            }
         }
     }
+    return null;
+}
 
+function applyFormat(paragraph, format, ctx) {
+    paragraph.applyParagraphStyle(format.style, true);
+    try {
+        // Перший символьний стиль документа -- завжди "[None]".
+        paragraph.applyCharacterStyle(ctx.doc.characterStyles.item(0));
+        paragraph.clearOverrides();
+    } catch (e) {
+        // Немає чого скидати.
+    }
+    var groups = [format.paragraph, format.character];
+    for (var g = 0; g < groups.length; g++) {
+        for (var name in groups[g]) {
+            if (!groups[g].hasOwnProperty(name)) {
+                continue;
+            }
+            try {
+                paragraph[name] = groups[g][name];
+            } catch (e2) {
+                // Одна недоступна властивість (напр. шрифт, якого немає на
+                // машині) не повинна зупиняти решту оформлення.
+            }
+        }
+    }
+}
+
+/**
+ * Формат за замовчуванням, коли зразка немає: просто стиль ролі з профілю.
+ */
+function profileFormat(role, ctx) {
+    var name = firstStyleNameForRole(ctx.styleRoles, role);
+    if (!name) {
+        return null;
+    }
+    var style = ctx.doc.paragraphStyles.itemByName(name);
+    return style.isValid ? { style: style, paragraph: {}, character: {} } : null;
+}
+
+/**
+ * Замінює весь вміст фрейму абзацами "parts" ([{role, text}]) і оформлює
+ * кожен за його роллю. Повертає true, якщо текст поміщається.
+ *
+ * Лід без зразка у фреймі оформлюється як тіло: у таких фреймах (короткі
+ * статті MIF) верстальниця й сама не виділяє лід.
+ */
+function fillFrame(item, parts, ctx) {
+    var samples = sampleFormats(item, ctx);
+    var body = samples.body || profileFormat("body", ctx) || samples.first;
+    var formats = {
+        headline: samples.first,
+        lead_intro: samples.lead_intro || body,
+        body: body,
+        subheadline: samples.subheadline || ctx.subheadlineSample ||
+            profileFormat("subheadline", ctx) || body
+    };
+
+    var texts = [];
+    for (var i = 0; i < parts.length; i++) {
+        texts.push(parts[i].text);
+    }
+    var story = item.parentStory;
+    story.contents = texts.join("\r");
+    for (var p = 0; p < parts.length; p++) {
+        if (formats[parts[p].role]) {
+            applyFormat(story.paragraphs.item(p), formats[parts[p].role], ctx);
+        }
+    }
+    return fitFrameText(item, parts, ctx);
+}
+
+/**
+ * Якщо текст не поміщається, підтискає Horizontal Scale ліда, тіла й
+ * підзаголовків крок за кроком до нижньої межі з плану (97%). Заголовок не
+ * чіпаємо: у нього власний, значно вужчий масштаб (у MIF 72-90%), і межі
+ * 97-102% лише розтягнули б його. Повертає true, якщо текст поміщається.
+ */
+function fitFrameText(item, parts, ctx) {
+    var paragraphs = item.parentStory.paragraphs;
+    for (var scale = ctx.maxScale - 1; item.overflows && scale >= ctx.minScale; scale--) {
+        for (var i = 0; i < parts.length; i++) {
+            if (parts[i].role !== "headline" && paragraphs.item(i).horizontalScale > scale) {
+                paragraphs.item(i).horizontalScale = scale;
+            }
+        }
+    }
     return !item.overflows;
+}
+
+/**
+ * Лід, тіло й підзаголовки статті як список абзаців для fillFrame.
+ */
+function bodyParts(article, includeLead) {
+    var parts = [];
+    if (includeLead && article.lead) {
+        parts.push({ role: "lead_intro", text: article.lead });
+    }
+    if (article.body) {
+        var isSubheading = {};
+        var indices = article.subheading_indices || [];
+        for (var i = 0; i < indices.length; i++) {
+            isSubheading["p" + indices[i]] = true;
+        }
+        var paragraphs = String(article.body).split("\n");
+        for (var p = 0; p < paragraphs.length; p++) {
+            if (!/\S/.test(paragraphs[p])) {
+                continue; // порожній абзац InDesign не рахує окремим, якщо він останній
+            }
+            parts.push({
+                role: isSubheading["p" + p] ? "subheadline" : "body",
+                text: paragraphs[p]
+            });
+        }
+    }
+    return parts;
+}
+
+function headlinePart(article) {
+    return { role: "headline", text: article.title };
+}
+
+function noteAttention(pageNumber, message) {
+    ATTENTION.push("стор. " + pageNumber + ": " + message);
+    log("[Рівень 2] Сторінка " + pageNumber + ": УВАГА -- " + message);
 }
 
 /**
@@ -707,12 +845,7 @@ function applyHeadlineFontAlternation(item, plan, articleIndex, pageNumber, slug
     }
 
     try {
-        // Застосовуємо лише до ПЕРШОГО абзацу (не всього item.texts[0]) --
-        // для звичайного окремого заголовкового фрейму це те саме (там і
-        // так лише один абзац), а для "комбо"-фрейму (заголовок+тіло в
-        // одній історії, див. COMBO_ELIGIBLE_ROLE) це критично: інакше
-        // чергування шрифту зачепило б і текст тіла статті, а не лише
-        // заголовок.
+        // Лише ПЕРШИЙ абзац: у фреймі може лежати вся стаття.
         var headlineRange = item.paragraphs.item(0).texts[0];
         headlineRange.appliedFont = font;
         try {
@@ -781,360 +914,232 @@ function findArticleByRole(articles, role) {
 }
 
 /**
- * Переприв'язує головне фото сторінки 1 (фіксований frame ID з
- * page1_layout.main_photo_frame_id) на зображення головної статті.
- * Захисний принцип, як і в applyArticlesToPage: будь-яка невдача (не
- * знайдено фрейм, немає image_path, помилка relink) лише пишеться у
- * $.writeln і пропускається без здогадок.
+ * Переприв'язує фото у фреймі на файл статті. Якщо статті фото не надали,
+ * старе фото лишається на місці (прибирання фреймів ще не автоматизоване),
+ * тож про це обов'язково попереджаємо.
  */
-function applyPage1PhotoSlot(page, hexId, article, pageNumber) {
-    var numericId = parseInt(hexId, 16);
-    if (isNaN(numericId)) {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: некоректний ID '" + hexId +
-            "' для головного фото -- пропущено."
-        );
-        return;
-    }
-    var frame = findByExactId(page, numericId);
-    if (!frame) {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: фрейм з id " + hexId +
-            " (головне фото) не знайдено на сторінці -- пропущено."
-        );
-        return;
-    }
+function replacePhoto(frameItem, article, pageNumber) {
     if (!article.image_path) {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: для головної статті '" +
-            article.slug + "' немає image_path -- фото не переприв'язано."
+        noteAttention(
+            pageNumber, "для статті '" + article.slug + "' немає фото -- у фреймі лишилось СТАРЕ фото."
         );
         return;
     }
     try {
-        frame.allGraphics[0].itemLink.relink(new File(article.image_path));
+        frameItem.allGraphics[0].itemLink.relink(new File(article.image_path));
         log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: головне фото переприв'язано на " +
-            article.image_path + "."
+            "[Рівень 2] Сторінка " + pageNumber + ", стаття '" + article.slug +
+            "': фото переприв'язано на " + article.image_path + "."
         );
     } catch (e) {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: НЕ вдалося переприв'язати головне " +
-            "фото (" + e + ")."
+        noteAttention(
+            pageNumber, "не вдалося замінити фото статті '" + article.slug + "' (" + e + ")."
         );
     }
 }
 
 /**
- * Вставляє текст у фіксований (за hex ID з page1_layout) фрейм сторінки 1
- * і намагається підтиснути overset так само, як applyArticlesToPage.
- * "subheadingIndices"/"subheadStyleName" опціональні -- передаються лише
- * для тіла статті (заголовок підзаголовків не має).
+ * Знаходить фіксований фрейм сторінки 1 за hex ID з page1_layout, або null
+ * (з попередженням).
  */
-function applyPage1TextSlot(page, hexId, text, minScale, pageNumber, label, subheadingIndices, subheadStyleName) {
+function findPage1Frame(page, hexId, label, pageNumber) {
     var numericId = parseInt(hexId, 16);
-    if (isNaN(numericId)) {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: некоректний ID '" + hexId +
-            "' для " + label + " -- пропущено."
-        );
-        return;
-    }
-    var frame = findByExactId(page, numericId);
+    var frame = isNaN(numericId) ? null : findByExactId(page, numericId);
     if (!frame) {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: фрейм з id " + hexId + " (" + label +
-            ") не знайдено на сторінці -- пропущено."
-        );
+        noteAttention(pageNumber, "фрейм '" + label + "' (id " + hexId + ") не знайдено -- пропущено.");
+    }
+    return frame;
+}
+
+function fillPage1Frame(page, hexId, parts, label, pageNumber, ctx) {
+    var frame = findPage1Frame(page, hexId, label, pageNumber);
+    if (!frame) {
         return;
     }
-    if (setFrameText(frame, text)) {
-        applySubheadingStyles(frame, subheadingIndices, subheadStyleName);
-        if (!fitFrameText(frame, minScale)) {
-            log(
-                "[Рівень 2, стор." + pageNumber + "] page1_layout: " + label + " не поміщається " +
-                "навіть при Horizontal Scale " + minScale + "% -- потрібне ручне втручання " +
-                "верстальниці."
-            );
-        }
-    } else {
-        log(
-            "[Рівень 2, стор." + pageNumber + "] page1_layout: " + label + " -- немає тексту для " +
-            "вставки (пропущено без змін)."
-        );
+    if (!fillFrame(frame, parts, ctx)) {
+        noteAttention(pageNumber, label + " -- текст не поміщається у фрейм.");
     }
 }
 
 /**
- * Спеціальна обробка сторінки 1 МІФ (status="planned_page1_special" у
- * layout_plan.json). На відміну від findArticleClusters/applyArticlesToPage
- * (геометричне кластерування для сторінок 2-7 і Диховності), тут
- * підставляються фіксовані IDML Self ID з profiles/mif.yaml.page1_layout,
- * знайдені й перевірені на стабільність по 3 зразках issue07/08/09 --
- * сторінка 1 має ~38 текстових фреймів (шапка, штрих-код, тизери інших
- * сторінок тощо), для яких геометричне кластерування не підходить (його
- * захисний принцип "кількість кластерів != кількість статей -- пропустити
- * всю сторінку" майже напевно спрацював би хибно на такій кількості
- * непов'язаних елементів).
+ * Спеціальна обробка сторінки 1 МІФ (status="planned_page1_special"). На
+ * відміну від сторінок 2-7 тут не геометричне групування, а фіксовані IDML
+ * Self ID з profiles/mif.yaml.page1_layout: на сторінці ~38 текстових фреймів
+ * (шапка, штрих-код, анонси інших сторінок), для яких групування не підходить.
  *
- * Правила (підтверджені верстальницею, див. profiles/mif.yaml):
- *   - роль "main" (найдовша стаття, окрім прогнозу магнітних бур) --
- *     велике фото зліва + заголовок + тіло у фіксовані фрейми.
- *   - роль "storm_forecast" (стаття з ключовим словом
- *     storm_forecast_keyword) -- один фрейм, що вже має кольоровий фон у
- *     шаблоні (перевірено на зразках) -- скрипт лише вставляє заголовок і
- *     тіло одним блоком, колір не чіпає.
- * "Народні прикмети" СВІДОМО не автоматизовано (жодного разу не було
- * фактично розміщено на сторінці в 3 зразках -- див. profiles/mif.yaml) --
- * лишається ручною вставкою верстальниці.
+ *   - роль "main" -- велике фото, заголовок, і лід + тіло в одному фреймі;
+ *   - роль "storm_forecast" -- заголовок, лід і тіло в одному фреймі, що вже
+ *     має кольоровий фон у шаблоні.
+ * "Народні прикмети" СВІДОМО лишаються ручною роботою (див. profiles/mif.yaml).
  */
-function applyMifPage1Special(page, pagePlan, plan) {
-    var layout = plan.page1_layout;
+function applyMifPage1Special(page, pagePlan, ctx) {
+    var layout = ctx.plan.page1_layout;
     if (!layout) {
-        log(
-            "[Рівень 2, стор." + pagePlan.page + "] page1_layout відсутній у плані -- пропущено."
-        );
+        log("[Рівень 2, стор." + pagePlan.page + "] page1_layout відсутній у плані -- пропущено.");
         SKIPPED_PAGES.push(pagePlan.page + " (немає page1_layout у плані)");
         return;
     }
-    var minScale = plan.min_horizontal_scale || 97;
-    var subheadStyleName = firstStyleNameForRole(plan.paragraph_style_roles, "subheadline");
 
     var mainArticle = findArticleByRole(pagePlan.articles, "main");
-    if (mainArticle) {
-        applyPage1PhotoSlot(page, layout.main_photo_frame_id, mainArticle, pagePlan.page);
-        applyPage1TextSlot(
-            page, layout.main_headline_frame_id, mainArticle.title, minScale, pagePlan.page,
-            "заголовок головної статті"
+    if (mainArticle && mainArticle.title && mainArticle.body) {
+        var photoFrame = findPage1Frame(
+            page, layout.main_photo_frame_id, "головне фото", pagePlan.page
         );
-        applyPage1TextSlot(
-            page, layout.main_body_frame_id, mainArticle.body, minScale, pagePlan.page,
-            "тіло головної статті", mainArticle.subheading_indices, subheadStyleName
+        if (photoFrame) {
+            replacePhoto(photoFrame, mainArticle, pagePlan.page);
+        }
+        fillPage1Frame(
+            page, layout.main_headline_frame_id, [headlinePart(mainArticle)],
+            "заголовок головної статті", pagePlan.page, ctx
+        );
+        fillPage1Frame(
+            page, layout.main_body_frame_id, bodyParts(mainArticle, true),
+            "текст головної статті", pagePlan.page, ctx
         );
     } else {
-        log(
-            "[Рівень 2, стор." + pagePlan.page + "] page1_layout: роль 'main' не призначено жодній " +
-            "статті -- фото/заголовок/тіло головної статті не змінено."
-        );
+        noteAttention(pagePlan.page, "немає повного тексту головної статті -- її не змінено.");
     }
 
     var stormArticle = findArticleByRole(pagePlan.articles, "storm_forecast");
-    if (stormArticle) {
-        var stormText = stormArticle.title
-            ? stormArticle.title + "\n" + stormArticle.body
-            : stormArticle.body;
-        applyPage1TextSlot(
-            page, layout.storm_forecast_frame_id, stormText, minScale, pagePlan.page,
-            "прогноз магнітних бур"
+    if (stormArticle && stormArticle.title && (stormArticle.lead || stormArticle.body)) {
+        fillPage1Frame(
+            page, layout.storm_forecast_frame_id,
+            [headlinePart(stormArticle)].concat(bodyParts(stormArticle, true)),
+            "прогноз магнітних бур", pagePlan.page, ctx
         );
     } else {
-        log(
-            "[Рівень 2, стор." + pagePlan.page + "] page1_layout: роль 'storm_forecast' не " +
-            "призначено жодній статті -- прогноз магнітних бур не змінено."
-        );
+        noteAttention(pagePlan.page, "немає тексту прогнозу магнітних бур -- його не змінено.");
     }
 
-    log(
-        "[Рівень 2, стор." + pagePlan.page + "] page1_layout: спеціальна обробка сторінки 1 " +
-        "завершена (\"Народні прикмети\" свідомо не автоматизовано)."
-    );
+    for (var i = 0; i < pagePlan.articles.length; i++) {
+        if (!pagePlan.articles[i].role) {
+            noteAttention(
+                pagePlan.page, "статтю '" + pagePlan.articles[i].title + "' треба поставити вручну."
+            );
+        }
+    }
 }
 
 /**
- * Групує сторінку за геометрією, (для фото) переприв'язує посилання на
- * нові файли зі layout_plan.json і вставляє текст заголовка/ліда/тіла
- * статті у відповідні за роллю фрейми (headline / lead_intro / body).
- *
- * Захисний принцип: якщо мапа ролей для газети ще "TBD", або кількість
- * знайдених кластерів не збігається з кількістю запланованих статей --
- * сторінка пропускається без жодних змін (краще нічого не зробити, ніж
- * вгадати неправильно). Так само, якщо для статті немає title/lead/body
- * (Рівень 1 не зміг їх розпізнати) -- відповідний фрейм лишається без
- * змін, а не затирається порожнім текстом.
+ * Вирішує, що куди вставити для однієї статті. Повертає список
+ * {frame, parts} -- або null, якщо шаблон не має місця для тексту статті
+ * (тоді не чіпаємо нічого: краще ціла стара стаття, ніж половина нової).
  */
-function applyArticlesToPage(page, pagePlan, plan) {
-    var hasStyleRoles = plan.paragraph_style_roles && typeof plan.paragraph_style_roles === "object";
-    var hasSizeRoles = plan.character_size_roles && typeof plan.character_size_roles === "object" &&
-        typeof plan.character_size_roles.body_point_size_max === "number" &&
-        typeof plan.character_size_roles.headline_like_point_size_min === "number";
+function planArticleFill(cluster, article, ctx) {
+    var headline = cluster.headline;
+    if (frameHoldsBody(headline, ctx)) {
+        return [{ frame: headline, parts: [headlinePart(article)].concat(bodyParts(article, true)) }];
+    }
+    var lead = findMemberByRole(cluster, "lead_intro");
+    var body = findMemberByRole(cluster, "body");
+    var fills = [{ frame: headline, parts: [headlinePart(article)] }];
+    if (lead && body) {
+        if (article.lead) {
+            fills.push({ frame: lead, parts: [{ role: "lead_intro", text: article.lead }] });
+        }
+        fills.push({ frame: body, parts: bodyParts(article, false) });
+        return fills;
+    }
+    if (lead || body) {
+        fills.push({ frame: lead || body, parts: bodyParts(article, true) });
+        return fills;
+    }
+    return null;
+}
 
-    if (!hasStyleRoles && !hasSizeRoles) {
-        log(
-            "[Рівень 2] Сторінка " + pagePlan.page + ": ні paragraph_style_roles, ні " +
-            "character_size_roles для газети '" + plan.newspaper_id + "' не розв'язано -- " +
-            "групування статей і relink фото пропущено для цієї сторінки."
-        );
-        SKIPPED_PAGES.push(pagePlan.page + " (немає paragraph_style_roles/character_size_roles)");
+/**
+ * Розкладає статті на сторінку, якщо кожній статті відповідає рівно одне
+ * місце в шаблоні. Інакше сторінка лишається без ЖОДНИХ змін: усе
+ * перевіряємо до першої заміни, щоб не лишити сторінку заповненою наполовину.
+ */
+function applyArticlesToPage(page, pagePlan, ctx) {
+    function skip(reason) {
+        log("[Рівень 2] Сторінка " + pagePlan.page + ": " + reason + " -- пропущено без змін.");
+        SKIPPED_PAGES.push(pagePlan.page + " (" + reason + ")");
+    }
+
+    if (!ctx.styleRoles && !ctx.sizeRoles) {
+        skip("для газети '" + ctx.plan.newspaper_id + "' не визначено ролей стилів");
         return;
     }
 
-    var styleToRole = hasStyleRoles ? buildStyleToRoleMap(plan.paragraph_style_roles) : {};
-    var sizeRoles = hasSizeRoles ? plan.character_size_roles : null;
-    var subheadStyleName = hasStyleRoles ? firstStyleNameForRole(plan.paragraph_style_roles, "subheadline") : null;
-    // Використовуються лише для "комбо"-кластерів (див. applyStyleFromIndex
-    // нижче) -- переформатовують лід/тіло, вставлені в один фрейм разом із
-    // заголовком, на їхні "рідні" стилі замість заголовкового/кікерного.
-    var comboLeadStyleName = hasStyleRoles ? firstStyleNameForRole(plan.paragraph_style_roles, "lead_intro") : null;
-    var comboBodyStyleName = hasStyleRoles ? firstStyleNameForRole(plan.paragraph_style_roles, "body") : null;
-    var clusters = findArticleClusters(page, styleToRole, sizeRoles);
+    var grouping = findArticleClusters(page, ctx);
+    var clusters = grouping.clusters;
+    var i;
 
-    if (clusters.length !== pagePlan.articles.length) {
-        log(
-            "[Рівень 2] Сторінка " + pagePlan.page + ": знайдено " + clusters.length +
-            " кластер(и/ів) заголовків, але заплановано " + pagePlan.articles.length +
-            " статей(і) -- пропущено без змін (не вгадуємо парування)."
-        );
-        for (var ci = 0; ci < clusters.length; ci++) {
+    if (clusters.length !== pagePlan.articles.length ||
+        (ctx.styleRoles && grouping.unclaimed.length > 0)) {
+        // Буквально всі фрейми з роллю й стилем -- щоб було видно, чому
+        // якийсь із них не розпізнано як статтю.
+        for (i = 0; i < clusters.length; i++) {
             log(
-                "[Рівень 2] Сторінка " + pagePlan.page + ": кластер #" + (ci + 1) + " -- " +
-                describeClusterForLog(clusters[ci])
+                "[Рівень 2] Сторінка " + pagePlan.page + ": місце під статтю #" + (i + 1) + " -- " +
+                describeClusterForLog(clusters[i])
             );
         }
-        // Розбіжність найчастіше означає, що частина фреймів на сторінці
-        // НЕ отримала роль "headline", хоча має бути окремою статтею --
-        // покажемо буквально всі текстові/фото-фрейми сторінки з їхньою
-        // роллю й реальною назвою стилю абзаца, щоб було видно, чи стиль
-        // просто не входить у paragraph_style_roles профілю (типова
-        // причина: секондарний заголовок отримав інший/ручний стиль).
-        var allFrames = collectPageFrames(page, styleToRole, sizeRoles);
-        for (var fi = 0; fi < allFrames.length; fi++) {
+        var allFrames = collectPageFrames(page, ctx);
+        for (i = 0; i < allFrames.length; i++) {
             log(
-                "[Рівень 2] Сторінка " + pagePlan.page + ": фрейм #" + (fi + 1) + " -- " +
-                describeFrameForLog(allFrames[fi])
+                "[Рівень 2] Сторінка " + pagePlan.page + ": фрейм #" + (i + 1) + " -- " +
+                describeFrameForLog(allFrames[i])
             );
         }
-        SKIPPED_PAGES.push(
-            pagePlan.page + " (кластерів: " + clusters.length + ", статей у плані: " +
-            pagePlan.articles.length + ")"
+        skip(
+            clusters.length !== pagePlan.articles.length
+                ? "місць під статті в шаблоні: " + clusters.length + ", статей у номері: " +
+                    pagePlan.articles.length
+                : "є текст без заголовка, незрозуміло до якої статті він належить"
         );
         return;
     }
 
-    // Tie-break on sub_order (present when several articles were split out
-    // of one multi-article source file and share the same order) -- the
-    // ExtendScript engine's Array.sort is not guaranteed stable, so an
-    // explicit compound key is required here even though Python's sort
-    // already handles this correctly via stability alone.
+    // Явний складений ключ: сортування рушія ExtendScript не гарантовано
+    // стабільне, а статті з одного файлу мають однаковий order.
     var articles = pagePlan.articles.slice().sort(function (a, b) {
-        if (a.order !== b.order) return a.order - b.order;
+        if (a.order !== b.order) {
+            return a.order - b.order;
+        }
         return (a.sub_order || 0) - (b.sub_order || 0);
     });
 
-    for (var i = 0; i < clusters.length; i++) {
-        var cluster = clusters[i];
+    var fillsByArticle = [];
+    for (i = 0; i < articles.length; i++) {
+        if (!articles[i].title || !articles[i].body) {
+            skip("стаття '" + articles[i].slug + "' без заголовка або тексту");
+            return;
+        }
+        var fills = planArticleFill(clusters[i], articles[i], ctx);
+        if (!fills) {
+            skip("у шаблоні немає фрейму для тексту статті '" + articles[i].slug + "'");
+            return;
+        }
+        fillsByArticle.push(fills);
+    }
+
+    for (i = 0; i < articles.length; i++) {
         var article = articles[i];
-        var photoMember = findPhotoMember(cluster);
-
-        if (photoMember && article.image_path) {
-            try {
-                photoMember.item.allGraphics[0].itemLink.relink(new File(article.image_path));
-                log(
-                    "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug +
-                    "': фото переприв'язано на " + article.image_path + "."
-                );
-            } catch (e) {
-                log(
-                    "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug +
-                    "': НЕ вдалося переприв'язати фото (" + e + ")."
-                );
-            }
+        var fits = true;
+        for (var f = 0; f < fillsByArticle[i].length; f++) {
+            var fill = fillsByArticle[i][f];
+            fits = fillFrame(fill.frame.item, fill.parts, ctx) && fits;
+        }
+        applyHeadlineFontAlternation(
+            clusters[i].headline.item, ctx.plan, i, pagePlan.page, article.slug
+        );
+        log(
+            "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug +
+            "': вставлено повністю (фрейм id " + clusters[i].headline.item.id + ")."
+        );
+        if (!fits) {
+            noteAttention(pagePlan.page, "стаття '" + article.slug + "' не поміщається у фрейм.");
         }
 
-        log(
-            "[Рівень 2] Сторінка " + pagePlan.page + ": заголовковий фрейм (id " + cluster.headline.item.id +
-            ") <-> стаття '" + article.slug + "'."
-        );
-
-        var leadMember = findMemberByRole(cluster, "lead_intro");
-        var bodyMember = findMemberByRole(cluster, "body");
-        var minScale = plan.min_horizontal_scale || 97;
-
-        var inserted = [];
-        var skipped = [];
-        var overset = [];
-
-        if (cluster.headline.isComboHeadline) {
-            // "Комбо"-кластер (див. COMBO_ELIGIBLE_ROLE): заголовок і тіло
-            // статті живуть в ОДНІЙ історії одного фрейма, тому їх не можна
-            // вставляти окремими викликами setFrameText (кожен виклик
-            // затирає всю історію) -- натомість збираємо один об'єднаний
-            // текст (заголовок [+ лід] + тіло) і вставляємо його одним
-            // викликом, а індекси підзаголовків зсуваємо на кількість
-            // абзаців, вставлених ПЕРЕД тілом.
-            var comboLeadOffset = article.lead ? 1 : 0;
-            var comboBodyText = article.lead ? (article.lead + "\n" + article.body) : article.body;
-            var comboText = article.title + "\n" + comboBodyText;
-            var comboShift = 1 + comboLeadOffset;
-
-            if (setFrameText(cluster.headline.item, comboText)) {
-                inserted.push(article.lead ? "заголовок+лід+тіло (комбо)" : "заголовок+тіло (комбо)");
-                // Абзац 0 (заголовок) лишає свій "рідний" стиль фрейму
-                // (напр. "Zag_small"). Лід (якщо є) і тіло -- окремі
-                // абзаци того ж об'єднаного вставленого тексту -- інакше
-                // вони теж лишилися б із заголовковим стилем, що й було
-                // причиною катастрофічного overset (див. applyStyleFromIndex).
-                if (article.lead && comboLeadStyleName) {
-                    applyStyleFromIndex(cluster.headline.item, 1, comboLeadStyleName);
-                }
-                applyStyleFromIndex(cluster.headline.item, comboShift, comboBodyStyleName);
-                if (!fitFrameText(cluster.headline.item, minScale)) {
-                    overset.push("комбо");
-                }
-                applyHeadlineFontAlternation(cluster.headline.item, plan, i, pagePlan.page, article.slug);
-                var shiftedIndices = [];
-                for (var si = 0; si < article.subheading_indices.length; si++) {
-                    shiftedIndices.push(article.subheading_indices[si] + comboShift);
-                }
-                applySubheadingStyles(cluster.headline.item, shiftedIndices, subheadStyleName);
-            } else {
-                skipped.push("заголовок+тіло (комбо)");
-            }
-        } else {
-            if (setFrameText(cluster.headline.item, article.title)) {
-                inserted.push("заголовок");
-                if (!fitFrameText(cluster.headline.item, minScale)) {
-                    overset.push("заголовок");
-                }
-                applyHeadlineFontAlternation(cluster.headline.item, plan, i, pagePlan.page, article.slug);
-            } else {
-                skipped.push("заголовок");
-            }
-
-            if (leadMember) {
-                if (setFrameText(leadMember.item, article.lead)) {
-                    inserted.push("лід");
-                    if (!fitFrameText(leadMember.item, minScale)) {
-                        overset.push("лід");
-                    }
-                } else {
-                    skipped.push("лід");
-                }
-            }
-
-            if (bodyMember) {
-                if (setFrameText(bodyMember.item, article.body)) {
-                    inserted.push("тіло");
-                    if (!fitFrameText(bodyMember.item, minScale)) {
-                        overset.push("тіло");
-                    }
-                    applySubheadingStyles(bodyMember.item, article.subheading_indices, subheadStyleName);
-                } else {
-                    skipped.push("тіло");
-                }
-            }
-        }
-
-        log(
-            "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug + "': вставлено (" +
-            (inserted.length > 0 ? inserted.join(", ") : "нічого") + "); пропущено без змін (" +
-            (skipped.length > 0 ? skipped.join(", ") : "нічого") + ")."
-        );
-
-        if (overset.length > 0) {
-            log(
-                "[Рівень 2] Сторінка " + pagePlan.page + ", стаття '" + article.slug +
-                "': УВАГА -- текст не поміщається навіть при Horizontal Scale " + minScale +
-                "% (" + overset.join(", ") + ") -- потрібне ручне втручання верстальниці."
+        var photo = findMemberByRole(clusters[i], "photo");
+        if (photo) {
+            replacePhoto(photo.item, article, pagePlan.page);
+        } else if (article.image_path) {
+            noteAttention(
+                pagePlan.page, "у шаблоні немає місця під фото статті '" + article.slug + "'."
             );
         }
     }
@@ -1167,6 +1172,9 @@ function main() {
     var doc = app.open(docFile);
     setRunningHeaderVariables(doc, meta.issueDate, meta.issueNumber);
 
+    var ctx = buildContext(doc, plan);
+    ctx.subheadlineSample = findSubheadlineSample(ctx);
+
     for (var i = 0; i < plan.pages.length; i++) {
         var pagePlan = plan.pages[i];
         if (pagePlan.status !== "planned" && pagePlan.status !== "planned_page1_special") {
@@ -1174,33 +1182,23 @@ function main() {
         }
         var page = doc.pages.item(pagePlan.page - 1);
         if (pagePlan.status === "planned_page1_special") {
-            applyMifPage1Special(page, pagePlan, plan);
+            applyMifPage1Special(page, pagePlan, ctx);
         } else {
-            applyArticlesToPage(page, pagePlan, plan);
+            applyArticlesToPage(page, pagePlan, ctx);
         }
     }
 
     if (SKIPPED_PAGES.length > 0) {
         log(
             "!!! УВАГА: " + SKIPPED_PAGES.length + " сторінк(а/и) ПРОПУЩЕНО без жодних змін " +
-            "(стара стаття лишилась як є) -- " + SKIPPED_PAGES.join("; ") + ". " +
-            "Причина завжди одна з двох: невідповідність кількості кластерів/статей, або " +
-            "невідома роль абзацу -- див. деталі кластерів вище в цьому логу."
+            "(старі статті лишились як є) -- " + SKIPPED_PAGES.join("; ") + "."
         );
     } else {
-        log(
-            "Усі заплановані сторінки (\"planned\"/\"planned_page1_special\") оброблено без " +
-            "пропусків через невідповідність кластерів."
-        );
+        log("Усі заплановані сторінки оброблено без пропусків.");
     }
-
-    log(
-        "Готово (частково): preflight шрифтів, колонтитул, геометричне групування статей, " +
-        "relink фото, вставка тексту заголовка/ліда/тіла, підтискання overset-тексту " +
-        "(Horizontal Scale) та чергування шрифту заголовка (де підтверджено) виконано для " +
-        "газет із розв'язаною мапою ролей (paragraph_style_roles або, як fallback, " +
-        "character_size_roles); перевірка на реальному InDesign ще потрібна."
-    );
+    if (ATTENTION.length > 0) {
+        log("!!! Перевірте вручну:\n  - " + ATTENTION.join("\n  - "));
+    }
 
     return RUN_LOG.join("\n");
 }

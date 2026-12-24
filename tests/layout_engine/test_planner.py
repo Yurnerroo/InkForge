@@ -492,6 +492,12 @@ def test_plan_carries_page1_layout_metadata_for_the_extendscript_executor() -> N
     }
 
 
+def test_plan_carries_inline_headline_size_for_the_extendscript_executor() -> None:
+    plan = build_layout_plan(_manifest([]), _make_profile(inline_headline_min_point_size=12))
+
+    assert plan.inline_headline_min_point_size == 12
+
+
 def test_plan_defaults_page1_layout_to_none_when_not_confirmed() -> None:
     profile = _make_profile()
     manifest = _manifest([])

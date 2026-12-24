@@ -389,3 +389,15 @@ def test_read_docx_embedded_manual_line_breaks_are_normalized(tmp_path: Path) ->
     assert "\r" not in result.title
     assert "\v" not in result.title
     assert "\n" not in result.title
+
+
+def test_line_introducing_dialogue_is_not_a_subheading(tmp_path: Path) -> None:
+    path = tmp_path / "article.txt"
+    path.write_text(
+        "Заголовок\nЛід.\nПідзаголовок\nВона поправила йому комір:\n– Приїхали.\n",
+        encoding="utf-8",
+    )
+
+    (article,) = read_text_metrics_multi(path)
+
+    assert article.subheading_indices == [0]

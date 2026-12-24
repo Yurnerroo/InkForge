@@ -45,7 +45,9 @@ _LEAD_STYLE_HINTS = ("лід", "лид", "vrizka", "lead")
 # text -- only a bare, unpunctuated phrase (a real title/subheadline) is
 # period-less/exclamation-less/question-mark-less.
 _TRAILING_STRIP_CHARS = "\"'»)]” "
-_SENTENCE_TERMINATORS = (".", "!", "?", "…")
+# A colon counts too: such a line introduces the dialogue below it ("Вона на
+# мить завмерла, а тоді поправила йому комір:").
+_SENTENCE_TERMINATORS = (".", "!", "?", "…", ":")
 
 
 @dataclass
@@ -241,7 +243,7 @@ def _blank_gaps_from_lines(lines: list[str]) -> list[bool]:
 
 def _ends_with_sentence_terminator(text: str) -> bool:
     """True if ``text``'s last "real" character is sentence-ending
-    punctuation (``.``, ``!``, ``?``, or ``…``) -- the confirmed signal
+    punctuation (``.``, ``!``, ``?``, ``…`` or ``:``) -- the confirmed signal
     that a paragraph is a complete sentence (body text) rather than a
     title/subheadline. Trailing closing quotes/brackets/whitespace are
     stripped first so ``Заголовок."`` or ``«А груші?»`` are still

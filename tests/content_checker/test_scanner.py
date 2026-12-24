@@ -54,11 +54,28 @@ def test_is_fonts_folder_name_case_insensitive() -> None:
 def test_scan_issue_flags_photo_without_text(tmp_path: Path) -> None:
     page_dir = tmp_path / "02"
     page_dir.mkdir()
-    (page_dir / "2_1_photo-only.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (page_dir / "2_1_sport.txt").write_text("Текст.", encoding="utf-8")
+    (page_dir / "2_2_photo-only.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (page_dir / "2.jpg").write_bytes(b"\xff\xd8\xff\xd9")
 
     issue = scan_issue(tmp_path)
 
-    assert any("without a matching text file" in w for w in issue.all_warnings)
+    # Neither photo is an article, and each report names the text to match.
+    assert [a.slug for a in issue.pages[0].articles] == ["sport"]
+    for name in ("2_2_photo-only.jpg", "2.jpg"):
+        (warning,) = [w for w in issue.all_warnings if f"'{name}'" in w]
+        assert "'2_1_sport.jpg'" in warning
+
+
+def test_scan_issue_flags_unsupported_photo_format(tmp_path: Path) -> None:
+    page_dir = tmp_path / "02"
+    page_dir.mkdir()
+    (page_dir / "2_1_sport.txt").write_text("Текст.", encoding="utf-8")
+    (page_dir / "2_1_sport.webp").write_bytes(b"RIFF")
+
+    issue = scan_issue(tmp_path)
+
+    assert any("2_1_sport.webp" in w and ".webp не підтримується" in w for w in issue.all_warnings)
 
 
 def test_scan_issue_flags_duplicate_order(tmp_path: Path) -> None:
